@@ -1,0 +1,33 @@
+target/
+toolchain/
+probe/probe
+tests/softfloat_cpu
+*.o
+granum/dem/target/
+granum/target/
+tellus3d/target/
+yolo/venv/
+yolo/.ptx_*
+yolo/bench_batch_*.pt
+
+# Granum is a private code: its solver crate and the kernel source, PTX and Metal derived from it stay local
+granum/dem/
+granum/*.cu
+granum/*.ptx
+granum/*.metal
+
+# generated matrices, model files and outputs (see README for how to obtain them)
+tellus3d/k/
+yolo/*.pt
+yolo/*.onnx
+yolo/*.npy
+yolo/*.jpg
+yolo/yolov8n.plan.json
+yolo/train_log.json
+__pycache__/
+
+# built binaries, local notes
+examples/daxpy
+probe/tg
+plan.md
+.DS_Store

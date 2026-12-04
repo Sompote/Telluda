@@ -1,0 +1,18 @@
+[package]
+name = "telluda"
+version = "0.1.0"
+edition = "2021"
+description = "CUDA driver API on Apple Metal: PTX kernels run natively on Intel/AMD Mac GPUs"
+
+[lib]
+name = "telluda"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+amd = "0.2"
+metal = "0.31"
+objc = "0.2"
+
+[profile.release]
+opt-level = 3
+debug = 1

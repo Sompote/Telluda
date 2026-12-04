@@ -1,0 +1,399 @@
+# Telluda
+
+Telluda runs CUDA programs on an Intel-based Mac. It is one dynamic library that exports the CUDA driver
+interface, NVRTC, part of the CUDA runtime and part of cuDSS, and executes the work on the Mac's own GPU
+through Apple Metal, or on idle CPU cores. The host program is not changed.
+
+It is written in Rust (about 4,300 lines, with the Metal and C kernels) and was developed and measured on one
+machine: a 16-inch MacBook Pro, Intel Core i9-9880H, 32 GB, Radeon Pro 5500M 8 GB, macOS 14.4.1.
+It is a research prototype that covers what four test workloads needed, not a complete CUDA.
+
+![Architecture of Telluda in four layers](docs/img/fig_arch.png)
+
+*Unmodified host programs (layer 1) call the CUDA interfaces that Telluda exports (layer 2). The core
+(layer 3) translates kernels, keeps device memory, supplies double precision and a sparse solver, and routes
+every launch. The work runs on the Metal GPU or on host cores (layer 4).*
+
+## Contents
+
+- [What it does and what it does not](#what-it-does-and-what-it-does-not)
+- [Results at a glance](#results-at-a-glance)
+- [Build](#build)
+- [Using it with a CUDA program](#using-it-with-a-cuda-program)
+- [How it works](#how-it-works)
+- [Workloads and benchmarks](#workloads-and-benchmarks)
+- [Settings](#settings)
+- [Metal behaviour that shaped the design](#metal-behaviour-that-shaped-the-design)
+- [Limitations](#limitations)
+- [Repository layout](#repository-layout)
+- [Paper](#paper)
+
+## What it does and what it does not
+
+| A program that ... | Runs on Telluda? | How |
+|---|---|---|
+| ships its own CUDA kernels as PTX and calls the driver API | yes | PTX is translated to Metal |
+| compiles CUDA C at run time through NVRTC (Granum) | yes | clang (NVPTX target) behind the NVRTC entry points |
+| calls cuDSS for a sparse SPD solve (Tellus3D) | yes | Telluda's own sparse Cholesky behind the cuDSS interface |
+| is written as CUDA kernels driven from Python (the YOLOv8 programs in `yolo/`) | yes | driver API through `ctypes` |
+| needs PyTorch's CUDA backend, cuDNN, cuBLAS, TensorRT | **no** | closed NVIDIA libraries; no macOS CUDA build of PyTorch exists |
+| needs double-precision `sin`, `exp`, `log`, `pow` in a kernel | **no** | not implemented |
+| needs calls to non-inlined device functions | **no** | kernels must inline fully |
+
+## Results at a glance
+
+All on the Radeon Pro 5500M unless stated. Timings moved by up to a factor of two with other load on the
+machine, so only numbers from the same session compare.
+
+| Workload | Check | Speed |
+|---|---|---|
+| 16 test kernels (float, double, atomics, shared memory, loops) | identical to a CPU reference | — |
+| Software doubles (`softfloat64`) | 0 mismatches in 20 million operand sets per operation | `daxpy` 1.4 ms, `dnorm` 4.8 ms for 4 M elements |
+| Granum (discrete elements) | CPU engine vs CUDA engine within 2.4e-3 on four impact benchmarks | 5.7x a 16-thread CPU at 23,599 particles |
+| Tellus3D (sparse Cholesky, 333,234 unknowns) | residual 1.1e-15 after refinement | factorisation 14.4 s vs 47.6 s on 16 CPU threads |
+| YOLOv8n inference | same 5 detections as ONNX Runtime | 35 ms/image; ONNX Runtime CPU 35-37 ms, PyTorch MPS 45 ms |
+| YOLOv8n fine-tuning | 126 gradients within 2e-5 of autograd | step 0.49-0.61 s vs 0.73-0.87 s PyTorch CPU (loaded machine) |
+
+## Build
+
+Requirements: macOS on an Intel Mac with a Metal GPU, Rust (stable), Xcode Command Line Tools.
+
+```sh
+cargo build --release          # target/release/libtelluda.dylib
+# the CUDA library names that host programs look for point at the same file
+cd target/release && for l in libcuda.dylib libcuda.so.1 libnvrtc.so libcudart.so.12 libcudss.so.0; do ln -sf libtelluda.dylib $l; done
+```
+
+`cargo build --release --examples` builds only the examples and does **not** refresh the dylib.
+
+Two external tools are optional and are found at run time:
+
+| Tool | Needed for | Where Telluda looks |
+|---|---|---|
+| clang with the NVPTX target (LLVM 15.0.7 was used) | NVRTC, i.e. compiling CUDA C to PTX | `TELLUDA_CLANG`, else `toolchain/*/bin/clang++` in this folder. Homebrew has no LLVM bottle for Intel macOS 14; the official `clang+llvm-15.0.7-x86_64-apple-darwin21.0` release works. |
+| METIS (`libmetis.dylib`, 32-bit indices) | nested-dissection ordering in the sparse solver | `TELLUDA_METIS`, else `/usr/local/lib`, `/opt/homebrew/lib`. Without it the solver falls back to AMD, which needs about twice the memory on 3D meshes. |
+
+Tests:
+
+```sh
+cargo test --release -- --nocapture                      # 9 kernels from hand-written PTX, on the GPU
+TELLUDA_PTX=basic.ptx cargo test --release               # 6 of the 7 kernels compiled by clang
+cargo run --release --example reduce_stress              # the seventh (reduce42), 2,000 launches
+TELLUDA_ROUTE=cpu cargo test --release                   # the same on host cores
+clang++ -O2 -std=c++17 -ffp-contract=off tests/softfloat_cpu.cpp -o tests/softfloat_cpu && ./tests/softfloat_cpu
+```
+
+## Using it with a CUDA program
+
+A program that loads CUDA with `dlopen` needs only to find Telluda under the name it asks for:
+
+```sh
+export DYLD_LIBRARY_PATH=/path/to/telluda/target/release     # libcuda.so.1, libnvrtc.so, ... resolve here
+./my_cuda_program
+```
+
+A program that links at build time uses the header in `include/` (a subset of `cuda.h`):
+
+```sh
+clang -O2 -Iinclude examples/daxpy.c -Ltarget/release -lcuda -Wl,-rpath,@executable_path/../target/release -o examples/daxpy
+./examples/daxpy kernels/hand.ptx      # 4 million doubles: y = a*x + y, checked bit for bit against CPU fma
+```
+
+Kernel source compiled outside NVRTC uses `include/telluda_cuda.h` in place of NVIDIA's headers:
+
+```sh
+toolchain/*/bin/clang++ -x cuda --cuda-device-only -nocudainc -nocudalib -fms-extensions -O2 \
+    -mllvm -inline-threshold=100000 -Iinclude -S kernels/basic.cu -o kernels/basic.ptx
+```
+
+Entry points that exist: `cuInit`, `cuDeviceGet*`, `cuCtxCreate/Destroy/Synchronize`, `cuMemAlloc/Free/GetInfo`,
+`cuMemcpyHtoD/DtoH/DtoD` (and `Async`), `cuMemsetD8/D32`, `cuModuleLoad/LoadData/Unload/GetFunction/GetGlobal`,
+`cuLaunchKernel`, `cuStream*` (serial), `cuMemHostAlloc`; `nvrtcCreateProgram/CompileProgram/GetPTX/GetProgramLog`;
+`cudaMalloc/Free/Memcpy/DeviceSynchronize`; `cudssCreate/ConfigCreate/DataCreate/MatrixCreateCsr/MatrixCreateDn/Execute/DataGet`.
+Stream capture and graphs return "not supported". Two extensions report on Telluda itself:
+`telludaLastError(buf, len)` and `telludaRouterStats(buf, len)`.
+
+## How it works
+
+![Path of a kernel through Telluda](docs/img/fig1_pipeline.png)
+
+**PTX in, Metal out** (`src/ptx.rs`, `src/msl.rs`). PTX is the assembly every CUDA compiler emits. It is small and
+regular, so one translator serves any front end, and C++ itself is left to clang. Each PTX entry becomes one Metal
+kernel function; a CUDA block maps to a Metal thread group and the grid to the thread-group grid.
+
+**Linear device memory** (`src/rt.rs`). The whole CUDA address space is one Metal buffer and a device pointer is a
+byte offset into it, so pointer arithmetic and pointers stored in memory work unchanged. Shared (`__shared__`) and
+stack memory carry a tag in the top two address bits so generic PTX loads still resolve. Every access goes through
+32-bit words with bit-casts; differently typed pointers to the same bytes let the Metal compiler reorder accesses.
+
+**Exact doubles** (`shaders/softfloat64.h`). Metal has no `double`. IEEE-754 binary64 add, subtract, multiply,
+divide, square root, fused multiply-add, compare and convert are computed on 64-bit integers, round-to-nearest-even.
+The file compiles both as C++ and as Metal, so the CPU test checks the code the GPU runs. On the CPU route the
+hardware FPU is used instead.
+
+**Structured control flow** (`src/cfg.rs`). PTX has arbitrary branches and Metal has none. Blocks are laid out so
+that every natural loop is contiguous; a loop becomes `while (true) { ... break; }` and every other forward branch
+targets the end of a `do { ... } while (false);` scope. A dispatch loop (`switch` in `while`) remains as fallback
+for irreducible graphs only.
+
+**Atomics.** 32-bit integer atomics map directly, float atomics use a compare-and-swap loop, and 64-bit atomics use
+an address-hashed lock table whose steps are chained on the values returned, because GPU writes complete
+asynchronously.
+
+**Job router** (`src/rt.rs`, `src/cpu.rs`, `src/cap.rs`). The translated Metal source also compiles as C++ through
+a 77-line prelude, so the same kernel can run on host threads. Device memory exists twice at the same offsets, a
+private GPU buffer and a host mirror, and each allocation records which copy is current. For every large launch
+the router predicts the time on each device from the speed it has measured for that kernel, the number of idle
+cores (from the system's CPU tick counters, one core held in reserve) and the bytes that would have to move, and
+takes the smaller. Kernels with `__syncthreads` always run on the GPU.
+
+**Sparse direct solver** (`src/dss.rs`, `shaders/dss.metal`, `src/cudss.rs`). Analysis on the host: nested
+dissection (METIS) on a compressed graph, elimination tree, Gilbert-Ng-Peyton column counts, supernodes, a level
+schedule. Factorisation on the GPU in single precision: supernodal Cholesky level by level, blocked panels,
+16 x 16 tiled updates for wide supernodes, atomic adds into ancestors. Solve on the host; an FP64 request is served
+by double-precision iterative refinement and fails cleanly (so the caller can fall back) if the residual stays
+above 1e-9.
+
+## Workloads and benchmarks
+
+### 1. Test kernels
+
+`kernels/hand.ptx` (9 kernels, written by hand in the compiler's layout) and `kernels/basic.ptx` (7 kernels,
+clang output of `kernels/basic.cu`) are launched through the driver API and compared with a CPU reference.
+
+| Kernel | Exercises | Result |
+|---|---|---|
+| `saxpy`, `daxpy` | float and double fused multiply-add | 100,000 of 100,000 bit-identical |
+| `dnorm` | double multiply, sqrt, divide, abs | 100,000 of 100,000 bit-identical |
+| `block_sum` | shared memory, barriers, tree reduction | 391 of 391 blocks bit-identical |
+| `reduce42` | 43 kB shared memory, stack array | 2,000 of 2,000 launches bit-identical |
+| `histogram`, `accum` | 32-bit, 64-bit, double and float atomics | exact sums |
+| `collatz`, `mix`, `localtest` | loops, conversions, stack arrays, globals | all equal |
+
+Fixed costs (`cargo run --release --example overhead`): one launch and wait 0.18 ms; a write, six launches and a
+read 0.48 ms. Cost of software doubles on 4 M elements (`--example fpcost`): `saxpy` 0.63 ms (native float),
+`daxpy` 1.37 ms, `dnorm` 4.76 ms.
+
+### 2. Granum: discrete element method
+
+Granum compiles 906 lines of CUDA C at run time and runs 13 kernels. Its kernel source is unchanged; the test
+used a copy of its solver crate with one edit (the "CUDA is for Linux and Windows" check is lifted when
+`TELLUSDEM_NVRTC` is set). Granum is a private code, so that copy (`granum/dem`) is not in this repository;
+the commands below apply where it is present, and the benchmark outputs are in `paper/data`.
+
+```sh
+cd granum/dem && CARGO_TARGET_DIR=../target cargo build --release --example chung_ooi --example bench_cuda --example t2
+granum/run.sh chung_ooi /tmp/out        # Chung and Ooi (2011) impact benchmarks, CPU engine and CUDA engine
+granum/run.sh bench_cuda 20000          # speed of the CPU, wgpu and CUDA engines
+```
+
+| Chung and Ooi test | Quantities | Largest CPU-vs-GPU relative difference |
+|---|---|---|
+| 1: two glass spheres, elastic | 4 | 1.1e-5 |
+| 2: sphere on a rigid plane | 4 | 8.8e-4 |
+| 3: restitution 0 to 1 | 11 | 2.5e-5 |
+| 4: oblique impact, 17 angles | 3 per angle | 2.4e-3 |
+
+<img src="docs/img/fig2_test2.png" width="440" alt="Wall force in test 2, CPU engine and CUDA engine on Telluda">
+
+*Test 2: wall force from Granum's CPU engine and from its CUDA engine on the Radeon, and their difference.*
+
+<img src="docs/img/fig3_speed.png" width="440" alt="Throughput of the three Granum engines">
+
+| Particles | CPU, 16 threads | Granum's wgpu engine | CUDA engine on Telluda |
+|---|---|---|---|
+| 2,368 | 1,070 us/step | 179 us/step | 336 us/step |
+| 23,599 | 10,460 us/step | 1,028 us/step | 1,849 us/step |
+
+Structured control flow decided this workload: with the dispatch loop the contact-force kernel took 15 ms per
+launch, with structured code 0.5 ms. Only the sphere and wall paths are exercised; the clay, bond and
+pore-pressure kernels compile but were not run.
+
+### 3. Job router
+
+```sh
+TELLUDA_ROUTE=auto TELLUDA_STATS=1 ./my_program          # placement report at context destroy
+cargo run --release --example router 200                 # the workload below
+```
+
+<img src="docs/img/fig4_router.png" width="440" alt="Time per launch on the GPU route, the CPU route and with the router">
+
+200 launches of 4 M elements per kernel, one session:
+
+| Kernel | GPU route | CPU route | Router | Share of work the router put on the CPU |
+|---|---|---|---|---|
+| `saxpy` (float) | 0.47 ms | 2.22 ms | 0.77 ms | 1.5 % |
+| `daxpy` (double) | 1.44 ms | 3.90 ms | 1.96 ms | 2.9 % |
+| `dnorm` (double, sqrt, divide) | 7.72 ms | 5.41 ms | 6.16 ms | 81.9 % |
+
+With 12 of 16 cores kept busy by other processes the CPU route dropped from 12 threads to 1, and the router sent
+94 % of the `dnorm` work back to the GPU. The router pays off only for kernels that are slow on the GPU (software
+doubles). It gave no gain for Granum, and splitting one launch across both devices (`TELLUDA_HEAP=shared`) was
+slower overall, because a GPU buffer in shared storage made the Radeon 2.5 to 10 times slower.
+
+### 4. Tellus3D: sparse Cholesky behind cuDSS
+
+Tellus3D has no kernels of its own; its GPU path calls cuDSS. It runs unmodified with two environment variables.
+
+```sh
+tellus3d/run.sh K.bin cpu,gpu32,gpu64       # Tellus3D's own factorbench, built unmodified into tellus3d/target
+cargo run --release --example dss_test 40   # stand-alone: 40^3 grid Laplacian
+cargo run --release --example t3dk info K.bin   # symbolic analysis of a dumped Tellus3D matrix
+```
+
+For Tellus3D itself: `TELLUS3D_CUDART` and `TELLUS3D_CUDSS` both set to `target/release/libtelluda.dylib`.
+
+![Factorisation rate against size, and factorisation time against Tellus3D's CPU solver](docs/img/fig5_dss.png)
+
+Real stiffness matrix, 333,234 unknowns, 13.9 million stored entries, one run each:
+
+| Solver | Analysis | Factorisation | One solve | Residual |
+|---|---|---|---|---|
+| Tellus3D Cholesky, 16 CPU threads, FP64 | 1.6 s | 47.6 s | 0.51 s | 2.5e-15 |
+| Telluda, Radeon Pro 5500M, FP32 factor | 3.5 s | 14.4 s | 1.4 s | 1.1e-15 after refinement |
+| cuDSS, NVIDIA RTX 5090, FP32 (earlier record) | 1.2 s | 0.20 s | 0.007 s | 1.1e-15 after refinement |
+
+Grid Laplacians (nested dissection, second factorisation):
+
+| Unknowns | Factor entries | Factorisation | GFLOP/s |
+|---|---|---|---|
+| 27,000 | 4.1e6 | 0.139 s | 18.6 |
+| 64,000 | 1.5e7 | 0.493 s | 33.6 |
+| 125,000 | 3.7e7 | 1.289 s | 49.4 |
+| 216,000 | 8.9e7 | 5.851 s | 39.6 |
+
+Not supported: symmetric indefinite matrices (consolidation), hybrid memory mode, factors above one Metal buffer
+(3.5 GB). With AMD ordering the real matrix needs 4.0 GB and does not fit; with METIS it needs 2.0 GB.
+
+### 5. YOLOv8n inference
+
+`yolo/cuyolo.py` runs YOLOv8n from its ONNX export without PyTorch: 234 operations of 14 kinds as CUDA C kernels
+(`yolo/kernels.cu`), launched from Python. Three methods are taken from TensorRT: fusion and memory planning
+(104 launches per image instead of 156), per-layer timing of six convolution kernels with the fastest kept in
+`yolo/yolov8n.plan.json`, and one shape-specialised kernel per convolution layer.
+
+```sh
+python3 -m venv --system-site-packages yolo/venv && yolo/venv/bin/pip install ultralytics onnxruntime "numpy<2"
+# the model and the test image are not in the repository: export them once with Ultralytics
+cd yolo && venv/bin/python -c "from ultralytics import YOLO; from ultralytics.utils import ASSETS; import shutil; YOLO('yolov8n.pt').export(format='onnx', opset=12, simplify=True, imgsz=640); shutil.copy(str(ASSETS / 'bus.jpg'), 'bus.jpg')" && cd ..
+yolo/venv/bin/python yolo/cuyolo.py 20          # CUYOLO_RETUNE=1 repeats the tuning
+```
+
+![Convolution kernels compared, and four inference engines](docs/img/fig6_yolo.png)
+
+| Engine (640 x 640, medians of 20 images, one session) | Time per image |
+|---|---|
+| Telluda, tuned plan | 34.7 to 36.0 ms |
+| ONNX Runtime 1.22, CPU | 34.9 to 36.9 ms |
+| PyTorch 2.2.2, MPS, same GPU | 44.7 ms |
+| PyTorch 2.2.2, CPU | 129 ms |
+| Telluda, one kernel for all layers | `direct4` 40-44 ms, `tiled` 56 ms, `direct` 95 ms |
+
+Same five detections as ONNX Runtime on `bus.jpg`, boxes within 0.5 px, raw outputs within 3.2e-3.
+
+### 6. YOLOv8n fine-tuning
+
+`yolo/cutrain.py` and `yolo/train.cu`: forward pass, backward pass and SGD update on the GPU; the YOLO loss is
+Ultralytics' own, evaluated on the host for the three head outputs. Batch normalisation is folded into the
+convolutions and frozen, so this fine-tunes a pretrained network and does not train from scratch.
+
+```sh
+yolo/venv/bin/python yolo/check_train.py                               # forward and all 126 gradients vs PyTorch
+yolo/venv/bin/python yolo/train_demo.py 100 coco8.yaml 320 4 0.00005   # training, mirrored in PyTorch
+yolo/venv/bin/python yolo/bench_train.py 10                            # time per phase, vs PyTorch on the CPU
+yolo/venv/bin/python yolo/repeat_check.py 40                           # determinism of the passes
+```
+
+<img src="docs/img/fig7_train.png" width="440" alt="Training loss on Telluda and in PyTorch, and their relative difference">
+
+| Check (batch of 4 at 320 px) | Result |
+|---|---|
+| Head outputs vs PyTorch | within 7.6e-5 |
+| Loss on the first batch | 13.3807 in both |
+| 126 gradient tensors vs autograd | within 2.1e-5 relative |
+| 100 SGD steps on `coco8` | loss 13.38 to 9.65; PyTorch on the same batches 9.75 |
+
+| Three alternating runs on a loaded machine | Backward | Whole step |
+|---|---|---|
+| Telluda, first gradient kernels (`CUTRAIN_FAST=0`) | 694 to 856 ms | 865 to 1,066 ms |
+| Telluda, restructured gradient kernels | 320 to 406 ms | 494 to 613 ms |
+| PyTorch 2.2.2 CPU, same runs | 442 to 550 ms | 727 to 872 ms |
+
+The recipe is a demonstration only: on four validation images mAP50 fell from 0.618 (pretrained) to 0.356
+(0.364 in PyTorch with the same recipe). On a quiet machine the first kernels took 446 ms per step against
+286 ms for PyTorch; the restructured kernels were not timed in a quiet session. A learning rate of 2e-3 diverges
+in both engines without batch normalisation.
+
+## Settings
+
+Environment variables read by the library:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TELLUDA_ROUTE` | `gpu` | `gpu`: every launch on the GPU; `cpu`: on idle host cores where possible; `auto`: router |
+| `TELLUDA_HEAP` | two copies | `shared`: one shared buffer, so a launch may be split across devices (GPU much slower on it) |
+| `TELLUDA_HEAP_MB` | 1024 | size of the device address space (at most 3,584 on the 5500M) |
+| `TELLUDA_DEVICE` | discrete GPU | substring of a Metal device name, e.g. `intel` |
+| `TELLUDA_CPU_THREADS`, `TELLUDA_CPU_RESERVE` | all cores, 1 | cap on host threads; cores kept free |
+| `TELLUDA_TRACK` | on | `off`: treat every launch as touching all allocations |
+| `TELLUDA_STATS`, `TELLUDA_PROFILE`, `TELLUDA_DEBUG` | off | placement report; per-launch timing; solver and launch trace |
+| `TELLUDA_DUMP` | — | folder that receives the generated Metal and C++ source |
+| `TELLUDA_CLANG`, `TELLUDA_CLANG_FLAGS` | `toolchain/` | clang++ with NVPTX for NVRTC; extra flags |
+| `TELLUDA_HOST_CXX`, `TELLUDA_CACHE` | `/usr/bin/clang++`, `~/Library/Caches/telluda` | host compiler and cache of CPU builds |
+| `TELLUDA_METIS`, `TELLUDA_ORDER` | search, `metis` | METIS library path; `amd` forces minimum degree |
+| `TELLUDA_DISPATCH`, `TELLUDA_MSL_OVERRIDE`, `TELLUDA_COUNT`, `TELLUDA_QUIET` | off | translator debugging: force the dispatch loop, substitute Metal source, count loop passes, silence errors |
+
+The YOLO programs read `CUYOLO_CONV` (`auto`, `direct`, `direct4`, `direct8`, `direct16`, `tiled`, `spec`),
+`CUYOLO_RETUNE`, `CUYOLO_CUDA` / `CUYOLO_NVRTC` (library paths, to run on NVIDIA's libraries; not tried),
+`CUTRAIN_FAST`, `CUTRAIN_SPREAD` (threads per layer in the weight gradient, best at 4096), `CUTRAIN_BLOCK`.
+
+## Metal behaviour that shaped the design
+
+Observed on the Radeon Pro 5500M under macOS 14.4.1; each first showed up as wrong results.
+
+| Observation | Response |
+|---|---|
+| A `switch` inside a loop costs about the whole kernel body per pass | rebuild loops and block scopes (`src/cfg.rs`) |
+| Wrong values with `switch` fall-through into a loop target, and with stores to an uninitialised stack array | no fall-through; stack arrays zero-initialised |
+| Differently typed pointer accesses to the same bytes are reordered | all accesses through `uint` words with bit-casts |
+| Device writes and unused-result atomics complete asynchronously; plain reads may be stale | lock steps are atomic exchanges chained on returned values |
+| The default shading-language version follows the SDK the *host program* was built with | the runtime requests version 3.0 explicitly |
+
+## Limitations
+
+- One machine, mostly single timing runs, no comparison against an NVIDIA GPU for the translated kernels.
+- No calls to user device functions; only single-precision math calls are mapped; no double `sin`/`exp`/`log`/`pow`.
+- No cuBLAS, cuSOLVER, cuDNN, textures, stream capture; the CUDA runtime and cuDSS parts are what one program uses.
+- One heap buffer of at most 3.5 GB; shared memory must have a compile-time size.
+- Router: barrier kernels are GPU-only; a launch is split only with the shared buffer and without atomics; allocation
+  tracking assumes kernels reach memory through their arguments; math functions differ in the last bits by route.
+- Sparse solver: positive definite only; double precision by refinement; solves on the host; needs METIS for large 3D meshes.
+- YOLO: one model, one image for inference, eight images for training, frozen batch normalisation.
+- Intel UHD 630: contended 64-bit and float atomics timed out in an early build and were not retested.
+- One Granum run returned wrong wall forces on a build that was correct in 17 later runs; never reproduced or explained.
+
+## Repository layout
+
+| Path | Content |
+|---|---|
+| `src/ptx.rs`, `src/msl.rs`, `src/cfg.rs` | PTX parser, PTX to Metal translator, control-flow structuring |
+| `src/rt.rs`, `src/cpu.rs`, `src/cap.rs` | runtime and job router, CPU backend, idle-core monitor |
+| `src/capi.rs`, `src/nvrtc.rs`, `src/cudss.rs` | driver API, NVRTC, CUDA runtime and cuDSS entry points |
+| `src/dss.rs`, `shaders/dss.metal` | sparse Cholesky: analysis, GPU kernels, host solve and refinement |
+| `shaders/softfloat64.h`, `shaders/cpu_prelude.h` | software doubles (C++ and Metal); prelude that compiles Metal source as C++ |
+| `include/` | `cuda.h` subset for host programs, `telluda_cuda.h` for kernel source |
+| `kernels/`, `tests/`, `examples/` | test kernels, GPU and softfloat tests, small benchmarks and tools |
+| `granum/`, `tellus3d/`, `yolo/` | the three application workloads and their launch scripts |
+| `paper/` | manuscript (`manu.tex`, `manu.pdf`), figure scripts, benchmark data; `paper/build.sh` rebuilds it |
+| `docs/img/` | the figures used on this page |
+
+Not in the repository: `toolchain/` (LLVM), `target/` folders, `yolo/venv`, the YOLO model files and test image,
+the generated test matrices (`tellus3d/k`, made by `cargo run --release --example t3dk grid 30 out.bin`), and the
+Granum source copy (`granum/dem`).
+
+## Paper
+
+`paper/manu.pdf`: "Telluda: running CUDA kernels on Apple Metal and idle CPU cores through PTX translation, linear
+device memory, exact software double precision and a capacity-aware job router" (draft of 4 December 2026). The
+figures on this page are generated by `paper/make_figs.py` and `paper/make_arch.py`; `paper/data/` holds the
+benchmark outputs behind them.

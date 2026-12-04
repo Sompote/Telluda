@@ -1,0 +1,410 @@
+//
+// Hand-written in the layout that the LLVM NVPTX back-end and nvcc emit.
+// Used until a PTX compiler is available on this machine.
+//
+.version 6.4
+.target sm_50
+.address_size 64
+
+	// .globl	saxpy
+.visible .entry saxpy(
+	.param .u32 saxpy_param_0,
+	.param .f32 saxpy_param_1,
+	.param .u64 saxpy_param_2,
+	.param .u64 saxpy_param_3
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .f32 	%f<5>;
+	.reg .b32 	%r<6>;
+	.reg .b64 	%rd<8>;
+
+	ld.param.u32 	%r2, [saxpy_param_0];
+	mov.u32 	%r3, %ctaid.x;
+	mov.u32 	%r4, %ntid.x;
+	mov.u32 	%r5, %tid.x;
+	mad.lo.s32 	%r1, %r3, %r4, %r5;
+	setp.ge.s32 	%p1, %r1, %r2;
+	@%p1 bra 	$L__BB0_2;
+	ld.param.f32 	%f1, [saxpy_param_1];
+	ld.param.u64 	%rd3, [saxpy_param_2];
+	ld.param.u64 	%rd4, [saxpy_param_3];
+	cvta.to.global.u64 	%rd5, %rd4;
+	cvta.to.global.u64 	%rd6, %rd3;
+	mul.wide.s32 	%rd7, %r1, 4;
+	add.s64 	%rd1, %rd6, %rd7;
+	add.s64 	%rd2, %rd5, %rd7;
+	ld.global.f32 	%f2, [%rd1];
+	ld.global.f32 	%f3, [%rd2];
+	fma.rn.f32 	%f4, %f1, %f2, %f3;
+	st.global.f32 	[%rd2], %f4;
+$L__BB0_2:
+	ret;
+}
+
+.visible .entry daxpy(
+	.param .u32 daxpy_param_0,
+	.param .f64 daxpy_param_1,
+	.param .u64 daxpy_param_2,
+	.param .u64 daxpy_param_3
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<6>;
+	.reg .f64 	%fd<5>;
+	.reg .b64 	%rd<8>;
+
+	ld.param.u32 	%r2, [daxpy_param_0];
+	mov.u32 	%r3, %ctaid.x;
+	mov.u32 	%r4, %ntid.x;
+	mov.u32 	%r5, %tid.x;
+	mad.lo.s32 	%r1, %r3, %r4, %r5;
+	setp.ge.s32 	%p1, %r1, %r2;
+	@%p1 bra 	$L__BB1_2;
+	ld.param.f64 	%fd1, [daxpy_param_1];
+	ld.param.u64 	%rd3, [daxpy_param_2];
+	ld.param.u64 	%rd4, [daxpy_param_3];
+	cvta.to.global.u64 	%rd5, %rd4;
+	cvta.to.global.u64 	%rd6, %rd3;
+	mul.wide.s32 	%rd7, %r1, 8;
+	add.s64 	%rd1, %rd6, %rd7;
+	add.s64 	%rd2, %rd5, %rd7;
+	ld.global.f64 	%fd2, [%rd1];
+	ld.global.f64 	%fd3, [%rd2];
+	fma.rn.f64 	%fd4, %fd1, %fd2, %fd3;
+	st.global.f64 	[%rd2], %fd4;
+$L__BB1_2:
+	ret;
+}
+
+.visible .entry block_sum(
+	.param .u32 block_sum_param_0,
+	.param .u64 block_sum_param_1,
+	.param .u64 block_sum_param_2
+)
+{
+	.reg .pred 	%p<6>;
+	.reg .f32 	%f<8>;
+	.reg .b32 	%r<12>;
+	.reg .b64 	%rd<12>;
+	// demoted variable
+	.shared .align 4 .b8 _ZZ9block_sumE1s[1024];
+
+	ld.param.u32 	%r6, [block_sum_param_0];
+	ld.param.u64 	%rd3, [block_sum_param_1];
+	ld.param.u64 	%rd4, [block_sum_param_2];
+	mov.u32 	%r1, %tid.x;
+	mov.u32 	%r2, %ctaid.x;
+	mov.u32 	%r3, %ntid.x;
+	mad.lo.s32 	%r7, %r2, %r3, %r1;
+	setp.ge.s32 	%p1, %r7, %r6;
+	mov.f32 	%f7, 0f00000000;
+	@%p1 bra 	$L__BB2_2;
+	cvta.to.global.u64 	%rd5, %rd3;
+	mul.wide.s32 	%rd6, %r7, 4;
+	add.s64 	%rd7, %rd5, %rd6;
+	ld.global.f32 	%f7, [%rd7];
+$L__BB2_2:
+	mul.wide.u32 	%rd8, %r1, 4;
+	mov.u64 	%rd9, _ZZ9block_sumE1s;
+	add.s64 	%rd1, %rd9, %rd8;
+	st.f32 	[%rd1], %f7;
+	bar.sync 	0;
+	shr.u32 	%r11, %r3, 1;
+	setp.eq.s32 	%p2, %r11, 0;
+	@%p2 bra 	$L__BB2_7;
+$L__BB2_4:
+	setp.ge.u32 	%p3, %r1, %r11;
+	@%p3 bra 	$L__BB2_6;
+	add.s32 	%r8, %r11, %r1;
+	mul.wide.u32 	%rd10, %r8, 4;
+	add.s64 	%rd11, %rd9, %rd10;
+	ld.shared.f32 	%f4, [%rd11];
+	ld.f32 	%f5, [%rd1];
+	add.f32 	%f6, %f4, %f5;
+	st.shared.f32 	[%rd1], %f6;
+$L__BB2_6:
+	bar.sync 	0;
+	shr.u32 	%r11, %r11, 1;
+	setp.ne.s32 	%p4, %r11, 0;
+	@%p4 bra 	$L__BB2_4;
+$L__BB2_7:
+	setp.ne.s32 	%p5, %r1, 0;
+	@%p5 bra 	$L__BB2_9;
+	ld.shared.f32 	%f6, [_ZZ9block_sumE1s];
+	cvta.to.global.u64 	%rd2, %rd4;
+	mul.wide.u32 	%rd10, %r2, 4;
+	add.s64 	%rd11, %rd2, %rd10;
+	st.global.f32 	[%rd11], %f6;
+$L__BB2_9:
+	ret;
+}
+
+.visible .entry histogram(
+	.param .u32 histogram_param_0,
+	.param .u64 histogram_param_1,
+	.param .u64 histogram_param_2,
+	.param .u32 histogram_param_3
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<12>;
+	.reg .b64 	%rd<10>;
+
+	ld.param.u32 	%r2, [histogram_param_0];
+	ld.param.u64 	%rd1, [histogram_param_1];
+	ld.param.u64 	%rd2, [histogram_param_2];
+	ld.param.u32 	%r3, [histogram_param_3];
+	mov.u32 	%r4, %ctaid.x;
+	mov.u32 	%r5, %ntid.x;
+	mov.u32 	%r6, %tid.x;
+	mad.lo.s32 	%r1, %r4, %r5, %r6;
+	setp.ge.s32 	%p1, %r1, %r2;
+	@%p1 bra 	$L__BB3_2;
+	cvta.to.global.u64 	%rd3, %rd1;
+	mul.wide.s32 	%rd4, %r1, 4;
+	add.s64 	%rd5, %rd3, %rd4;
+	ld.global.u32 	%r7, [%rd5];
+	rem.u32 	%r8, %r7, %r3;
+	cvta.to.global.u64 	%rd6, %rd2;
+	mul.wide.u32 	%rd7, %r8, 4;
+	add.s64 	%rd8, %rd6, %rd7;
+	atom.global.add.u32 	%r9, [%rd8], 1;
+$L__BB3_2:
+	ret;
+}
+
+// sums[0] (f64), sums[1] (u64) and fsum[0] (f32) accumulate x[i] atomically
+.visible .entry accum(
+	.param .u32 accum_param_0,
+	.param .u64 accum_param_1,
+	.param .u64 accum_param_2,
+	.param .u64 accum_param_3
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .f32 	%f<4>;
+	.reg .b32 	%r<12>;
+	.reg .f64 	%fd<4>;
+	.reg .b64 	%rd<12>;
+
+	ld.param.u32 	%r2, [accum_param_0];
+	ld.param.u64 	%rd1, [accum_param_1];
+	ld.param.u64 	%rd2, [accum_param_2];
+	ld.param.u64 	%rd9, [accum_param_3];
+	mov.u32 	%r4, %ctaid.x;
+	mov.u32 	%r5, %ntid.x;
+	mov.u32 	%r6, %tid.x;
+	mad.lo.s32 	%r1, %r4, %r5, %r6;
+	setp.ge.s32 	%p1, %r1, %r2;
+	@%p1 bra 	$L__BB4_2;
+	cvta.to.global.u64 	%rd3, %rd1;
+	mul.wide.s32 	%rd4, %r1, 4;
+	add.s64 	%rd5, %rd3, %rd4;
+	ld.global.u32 	%r7, [%rd5];
+	cvt.rn.f64.u32 	%fd1, %r7;
+	cvta.to.global.u64 	%rd6, %rd2;
+	atom.global.add.f64 	%fd2, [%rd6], %fd1;
+	cvt.u64.u32 	%rd7, %r7;
+	atom.global.add.u64 	%rd8, [%rd6+8], %rd7;
+	cvt.rn.f32.u32 	%f1, %r7;
+	cvta.to.global.u64 	%rd10, %rd9;
+	atom.global.add.f32 	%f2, [%rd10], %f1;
+$L__BB4_2:
+	ret;
+}
+
+.visible .entry collatz(
+	.param .u32 collatz_param_0,
+	.param .u64 collatz_param_1,
+	.param .u64 collatz_param_2
+)
+{
+	.reg .pred 	%p<5>;
+	.reg .b32 	%r<10>;
+	.reg .b64 	%rd<14>;
+
+	ld.param.u32 	%r2, [collatz_param_0];
+	ld.param.u64 	%rd1, [collatz_param_1];
+	ld.param.u64 	%rd2, [collatz_param_2];
+	mov.u32 	%r4, %ctaid.x;
+	mov.u32 	%r5, %ntid.x;
+	mov.u32 	%r6, %tid.x;
+	mad.lo.s32 	%r1, %r4, %r5, %r6;
+	setp.ge.s32 	%p1, %r1, %r2;
+	@%p1 bra 	$L__BB5_5;
+	cvta.to.global.u64 	%rd3, %rd1;
+	mul.wide.s32 	%rd4, %r1, 8;
+	add.s64 	%rd5, %rd3, %rd4;
+	ld.global.u64 	%rd10, [%rd5];
+	mov.u32 	%r9, 0;
+	setp.eq.s64 	%p2, %rd10, 1;
+	@%p2 bra 	$L__BB5_4;
+$L__BB5_3:
+	and.b64 	%rd6, %rd10, 1;
+	setp.eq.s64 	%p3, %rd6, 0;
+	mul.lo.s64 	%rd7, %rd10, 3;
+	add.s64 	%rd8, %rd7, 1;
+	shr.u64 	%rd9, %rd10, 1;
+	selp.u64 	%rd10, %rd9, %rd8, %p3;
+	add.s32 	%r9, %r9, 1;
+	setp.ne.s64 	%p4, %rd10, 1;
+	@%p4 bra 	$L__BB5_3;
+$L__BB5_4:
+	cvta.to.global.u64 	%rd11, %rd2;
+	mul.wide.s32 	%rd12, %r1, 4;
+	add.s64 	%rd13, %rd11, %rd12;
+	st.global.u32 	[%rd13], %r9;
+$L__BB5_5:
+	ret;
+}
+
+.visible .entry dnorm(
+	.param .u32 dnorm_param_0,
+	.param .u64 dnorm_param_1,
+	.param .u64 dnorm_param_2,
+	.param .u64 dnorm_param_3
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<8>;
+	.reg .f64 	%fd<12>;
+	.reg .b64 	%rd<12>;
+
+	ld.param.u32 	%r2, [dnorm_param_0];
+	ld.param.u64 	%rd1, [dnorm_param_1];
+	ld.param.u64 	%rd2, [dnorm_param_2];
+	ld.param.u64 	%rd3, [dnorm_param_3];
+	mov.u32 	%r4, %ctaid.x;
+	mov.u32 	%r5, %ntid.x;
+	mov.u32 	%r6, %tid.x;
+	mad.lo.s32 	%r1, %r4, %r5, %r6;
+	setp.ge.s32 	%p1, %r1, %r2;
+	@%p1 bra 	$L__BB6_2;
+	cvta.to.global.u64 	%rd4, %rd1;
+	mul.wide.s32 	%rd5, %r1, 8;
+	add.s64 	%rd6, %rd4, %rd5;
+	ld.global.f64 	%fd1, [%rd6];
+	cvta.to.global.u64 	%rd7, %rd2;
+	add.s64 	%rd8, %rd7, %rd5;
+	ld.global.f64 	%fd2, [%rd8];
+	mul.f64 	%fd3, %fd2, %fd2;
+	fma.rn.f64 	%fd4, %fd1, %fd1, %fd3;
+	sqrt.rn.f64 	%fd5, %fd4;
+	sub.f64 	%fd6, %fd1, %fd2;
+	abs.f64 	%fd7, %fd6;
+	add.f64 	%fd8, %fd7, 0d3FF0000000000000;
+	div.rn.f64 	%fd9, %fd5, %fd8;
+	cvta.to.global.u64 	%rd9, %rd3;
+	add.s64 	%rd10, %rd9, %rd5;
+	st.global.f64 	[%rd10], %fd9;
+$L__BB6_2:
+	ret;
+}
+
+// d = (double)x[i] * 0.1 + (double)i ; writes d, (int)d and (float)d
+.visible .entry mix(
+	.param .u32 mix_param_0,
+	.param .u64 mix_param_1,
+	.param .u64 mix_param_2,
+	.param .u64 mix_param_3,
+	.param .u64 mix_param_4
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .f32 	%f<4>;
+	.reg .b32 	%r<10>;
+	.reg .f64 	%fd<8>;
+	.reg .b64 	%rd<16>;
+
+	ld.param.u32 	%r2, [mix_param_0];
+	ld.param.u64 	%rd1, [mix_param_1];
+	ld.param.u64 	%rd2, [mix_param_2];
+	ld.param.u64 	%rd3, [mix_param_3];
+	ld.param.u64 	%rd4, [mix_param_4];
+	mov.u32 	%r4, %ctaid.x;
+	mov.u32 	%r5, %ntid.x;
+	mov.u32 	%r6, %tid.x;
+	mad.lo.s32 	%r1, %r4, %r5, %r6;
+	setp.ge.s32 	%p1, %r1, %r2;
+	@%p1 bra 	$L__BB7_2;
+	cvta.to.global.u64 	%rd5, %rd1;
+	mul.wide.s32 	%rd6, %r1, 4;
+	add.s64 	%rd7, %rd5, %rd6;
+	ld.global.f32 	%f1, [%rd7];
+	cvt.f64.f32 	%fd1, %f1;
+	mul.f64 	%fd2, %fd1, 0d3FB999999999999A;
+	cvt.rn.f64.s32 	%fd3, %r1;
+	add.f64 	%fd4, %fd2, %fd3;
+	mul.wide.s32 	%rd8, %r1, 8;
+	cvta.to.global.u64 	%rd9, %rd2;
+	add.s64 	%rd10, %rd9, %rd8;
+	st.global.f64 	[%rd10], %fd4;
+	cvt.rzi.s32.f64 	%r7, %fd4;
+	cvta.to.global.u64 	%rd11, %rd3;
+	add.s64 	%rd12, %rd11, %rd6;
+	st.global.u32 	[%rd12], %r7;
+	cvt.rn.f32.f64 	%f2, %fd4;
+	cvta.to.global.u64 	%rd13, %rd4;
+	add.s64 	%rd14, %rd13, %rd6;
+	st.global.f32 	[%rd14], %f2;
+$L__BB7_2:
+	ret;
+}
+
+.global .align 8 .b8 lut[32] = {7, 0, 0, 0, 0, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0};
+
+// stack array through generic addressing, plus a module-level lookup table
+.visible .entry localtest(
+	.param .u32 localtest_param_0,
+	.param .u64 localtest_param_1
+)
+{
+	.local .align 8 .b8 	__local_depot8[32];
+	.reg .b64 	%SP;
+	.reg .b64 	%SPL;
+	.reg .pred 	%p<3>;
+	.reg .b32 	%r<10>;
+	.reg .b64 	%rd<20>;
+
+	mov.u64 	%SPL, __local_depot8;
+	cvta.local.u64 	%SP, %SPL;
+	ld.param.u32 	%r2, [localtest_param_0];
+	ld.param.u64 	%rd1, [localtest_param_1];
+	mov.u32 	%r3, %ctaid.x;
+	mov.u32 	%r4, %ntid.x;
+	mov.u32 	%r8, %tid.x;
+	mad.lo.s32 	%r1, %r3, %r4, %r8;
+	setp.ge.s32 	%p1, %r1, %r2;
+	@%p1 bra 	$L__BB8_3;
+	cvt.u64.u32 	%rd2, %r1;
+	st.u64 	[%SP+0], %rd2;
+	add.s64 	%rd3, %rd2, 1;
+	st.u64 	[%SP+8], %rd3;
+	add.s64 	%rd4, %rd2, 2;
+	st.u64 	[%SP+16], %rd4;
+	add.s64 	%rd5, %rd2, 3;
+	st.u64 	[%SP+24], %rd5;
+	mov.u32 	%r5, 0;
+	mov.u64 	%rd6, 0;
+	mov.u64 	%rd15, lut;
+$L__BB8_2:
+	add.s32 	%r6, %r1, %r5;
+	and.b32 	%r6, %r6, 3;
+	mul.wide.u32 	%rd7, %r6, 8;
+	add.s64 	%rd8, %SP, %rd7;
+	ld.u64 	%rd9, [%rd8];
+	mul.wide.u32 	%rd16, %r5, 8;
+	add.s64 	%rd17, %rd15, %rd16;
+	ld.global.u64 	%rd10, [%rd17];
+	mad.lo.s64 	%rd6, %rd9, %rd10, %rd6;
+	add.s32 	%r5, %r5, 1;
+	setp.lt.u32 	%p2, %r5, 4;
+	@%p2 bra 	$L__BB8_2;
+	cvta.to.global.u64 	%rd11, %rd1;
+	mul.wide.s32 	%rd12, %r1, 8;
+	add.s64 	%rd13, %rd11, %rd12;
+	st.global.u64 	[%rd13], %rd6;
+$L__BB8_3:
+	ret;
+}
