@@ -89,6 +89,7 @@ pub struct Runtime {
     cur: Option<CommandBuffer>,
     enc: Option<ComputeCommandEncoder>,
     pending: usize,
+    flush_every: usize,
     /// mirror ranges that a queued upload still has to read
     uploads_pending: Vec<(u64, u64)>,
     pub debug: bool,
@@ -142,7 +143,7 @@ impl Runtime {
             last: None, cur: None, enc: None, pending: 0, uploads_pending: Vec::new(),
             debug: std::env::var("TELLUDA_DEBUG").is_ok(), profile: std::env::var("TELLUDA_PROFILE").is_ok(),
             track: std::env::var("TELLUDA_TRACK").map_or(true, |v| v != "off"),
-            route, cap: Capacity::new(), stats: HashMap::new(), moved_to_gpu: 0, moved_to_host: 0,
+            flush_every: std::env::var("TELLUDA_FLUSH").ok().and_then(|s| s.parse().ok()).unwrap_or(512), route, cap: Capacity::new(), stats: HashMap::new(), moved_to_gpu: 0, moved_to_host: 0,
         };
         // null page and the spin-lock table must start as zero in both copies
         unsafe { std::ptr::write_bytes(rt.host_ptr, 0, HEAP_START as usize) };
@@ -397,7 +398,7 @@ impl Runtime {
                 MTLSize { width: grid[0] as u64, height: grid[1] as u64, depth: grid[2] as u64 },
                 MTLSize { width: block[0] as u64, height: block[1] as u64, depth: block[2] as u64 },
             );
-            if self.pending >= 512 { self.flush(); }
+            if self.pending >= self.flush_every { self.flush(); }
         });
     }
 

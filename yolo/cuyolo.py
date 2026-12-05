@@ -64,8 +64,9 @@ class Cuda:
 
     def alloc(self, shape):
         p = C.c_ulonglong()
-        self.ck(self.cu.cuMemAlloc_v2(C.byref(p), max(4 * int(np.prod(shape)), 4)), "cuMemAlloc")
-        return Dev(p.value, shape)
+        # 32 values of guard band on each side: the row-tiled convolution reads (and masks) a few values past a row end
+        self.ck(self.cu.cuMemAlloc_v2(C.byref(p), max(4 * int(np.prod(shape)), 4) + 256), "cuMemAlloc")
+        return Dev(p.value + 128, shape)
 
     def upload(self, a, into=None):
         a = np.ascontiguousarray(a, dtype=np.float32)
@@ -78,12 +79,13 @@ class Cuda:
         self.ck(self.cu.cuMemcpyDtoH_v2(a.ctypes.data, d.ptr, a.nbytes), "cuMemcpyDtoH")
         return a
 
-    def launch(self, name, n, *args):
-        """one thread per element, blocks of 256; Dev -> pointer, int -> int, float -> float"""
+    def launch(self, name, n, *args, block=256):
+        """one thread per element, blocks of `block`; Dev -> pointer, int -> int, float -> float"""
         vals = [C.c_ulonglong(a.ptr) if isinstance(a, Dev) else (C.c_float(a) if isinstance(a, float) else C.c_int(int(a))) for a in args]
         params = (C.c_void_p * len(vals))(*[C.cast(C.pointer(v), C.c_void_p) for v in vals])
-        self.ck(self.cu.cuLaunchKernel(self.funcs[name], (int(n) + 255) // 256, 1, 1, 256, 1, 1, 0, None, params, None), "cuLaunchKernel " + name)
+        self.ck(self.cu.cuLaunchKernel(self.funcs[name], (int(n) + block - 1) // block, 1, 1, block, 1, 1, 0, None, params, None), "cuLaunchKernel " + name)
         self.launches += 1
+        if self.tape is not None: self.tape.append((self.funcs[name], (int(n) + block - 1) // block, 1, block, 1, params, vals))
 
     def launch2d(self, name, gx, gy, bx, by, *args):
         """a two-dimensional grid of blocks of bx x by threads"""
@@ -91,6 +93,16 @@ class Cuda:
         params = (C.c_void_p * len(vals))(*[C.cast(C.pointer(v), C.c_void_p) for v in vals])
         self.ck(self.cu.cuLaunchKernel(self.funcs[name], int(gx), int(gy), 1, bx, by, 1, 0, None, params, None), "cuLaunchKernel " + name)
         self.launches += 1
+        if self.tape is not None: self.tape.append((self.funcs[name], int(gx), int(gy), bx, by, params, vals))
+
+    def replay(self, tape):
+        """launch a recorded list again (same kernels, grids and arguments)"""
+        f = self.cu.cuLaunchKernel
+        for fn, gx, gy, bx, by, params, _ in tape:
+            if f(fn, gx, gy, 1, bx, by, 1, 0, None, params, None) != 0: self.ck(1, "cuLaunchKernel (replay)")
+        self.launches += len(tape)
+
+    tape = None
 
     def sync(self): self.ck(self.cu.cuCtxSynchronize(), "cuCtxSynchronize")
 
@@ -101,6 +113,7 @@ class Cuda:
 
 SPECIAL = os.environ.get("CUYOLO_SPECIAL", "1") == "1"   # constant-size 1x1 and 3x3 kernels
 NOCOPY = os.environ.get("CUYOLO_NOCOPY", "1") == "1"     # concatenation without copies
+REPLAY = os.environ.get("CUYOLO_REPLAY", "1") == "1"     # replay the recorded launch list once the network is settled
 TACTICS = ["direct", "direct4", "direct8", "direct16", "tiled"]
 CONV = os.environ.get("CUYOLO_CONV", "auto")       # "auto" (fastest per layer, measured), or one of TACTICS
 # One kernel per convolution layer with the layer's sizes as compile-time constants (four output channels
@@ -139,6 +152,52 @@ extern "C" __global__ void conv_s%(id)d(const float* x, const float* w, const fl
     if (k0 + 3 < K) y[(k0 + 3) * P + p] = a3;
 }
 """
+# Row-tiled kernel (one per layer, sizes as constants). A thread owns %(G)d output channels by 4 pixels of one output
+# row. For each input channel and kernel row it reads the input row segment once and reuses it for every kernel
+# column, pixel and output channel, so one input value is loaded per (4 * G * KW) / R products. Threads are
+# ordered channel-major: a wave of threads shares its weights and reads consecutive input addresses. The weights
+# are repacked on the host as [K/4][C][kh][kw][4]. Row ends are masked, so the reads may touch up to R values
+# outside the tensor (the buffers carry a guard band).
+ROW = """
+extern "C" __global__ void conv_r%(G)d_%(id)d(const float* x, const float* w, const float* b, float* y) {
+    const int C = %(C)d, H = %(H)d, W = %(W)d, K = %(K)d, OH = %(OH)d, OW = %(OW)d, KH = %(kh)d, KW = %(kw)d, S = %(s)d, PAD = %(p)d;
+    const int G = %(G)d, NT = (OW + 3) / 4, Q = OH * NT, R = 3 * S + KW, P = OH * OW, J = C * KH * KW * 4;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (K / G) * Q) return;
+    int q = idx %% Q, k0 = (idx / Q) * G, oy = q / NT, ox = (q %% NT) * 4;
+    if (ox > OW - 4) ox = OW - 4;
+    float a[4][G];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < G; j++) a[i][j] = b[k0 + j];
+    int iyb = oy * S - PAD, ixb = ox * S - PAD;
+    bool ok[R];
+    for (int i = 0; i < R; i++) ok[i] = ixb + i >= 0 && ixb + i < W;
+    const float* wk = w + (k0 / 4) * J;
+    for (int c = 0; c < C; c++) {
+        for (int ky = 0; ky < KH; ky++) {
+            int iy = iyb + ky;
+            if (iy < 0 || iy >= H) continue;
+            const float* xr = x + (c * H + iy) * W + ixb;
+            float r[R];
+            for (int i = 0; i < R; i++) { float v = xr[i]; r[i] = ok[i] ? v : 0.0f; }
+            for (int kx = 0; kx < KW; kx++) {
+                const float* wv = wk + ((c * KH + ky) * KW + kx) * 4;
+                for (int g = 0; g < G / 4; g++)
+                    for (int j = 0; j < 4; j++) {
+                        float ww = wv[g * J + j];
+                        for (int i = 0; i < 4; i++) a[i][g * 4 + j] += r[kx + i * S] * ww;
+                    }
+            }
+        }
+    }
+    for (int j = 0; j < G; j++)
+        for (int i = 0; i < 4; i++) {
+            float v = a[i][j];
+            if (%(act)d) v = v / (1.0f + expf(-v));
+            y[(k0 + j) * P + oy * OW + ox + i] = v;
+        }
+}
+"""
+ROWS = [4, 8]
 KERNELS = ["conv2d", "conv2d_k4", "conv2d_k8", "conv2d_k16", "conv2d_t", "conv2d_t1", "conv2d_t3", "sigmoid", "binary", "maxpool", "upsample", "scatter_axis", "gather_axis", "transpose4", "softmax"]
 
 
@@ -167,7 +226,8 @@ class Net:
         self.dev_const, self.bufs = {}, {}
         # per-layer choice of convolution kernel, measured on this device and cached next to the model
         self.plan, self.timing, self.plan_dirty = {}, {}, False
-        self.conv_shape, self.spec = {}, {}
+        self.conv_shape, self.spec, self.row, self.wrow = {}, {}, {}, {}
+        self.tape = self.tape_out = None
         self.plan_path = os.path.splitext(path)[0] + ".plan.json"
         if CONV == "auto" and os.path.exists(self.plan_path) and not os.environ.get("CUYOLO_RETUNE"):
             import json
@@ -177,17 +237,29 @@ class Net:
         self.place, self.owned, self.shapes = {}, set(), {}
 
     def build_spec(self):
-        """engine building: compile one shape-specialised kernel per convolution layer (PTX cached on disk)"""
+        """engine building: compile shape-specialised kernels per convolution layer (PTX cached on disk)"""
         import hashlib
         names = sorted(self.conv_shape)
         src = "".join(SPEC % dict(self.conv_shape[n], id=i) for i, n in enumerate(names))
-        self.cuda.compile(src, [f"conv_s{i}" for i in range(len(names))], cache=os.path.join(HERE, ".ptx_" + hashlib.sha1(src.encode()).hexdigest()[:16]))
+        fn = [f"conv_s{i}" for i in range(len(names))]
+        self.row = {}
+        for i, n in enumerate(names):
+            s = self.conv_shape[n]
+            for G in ROWS:
+                if s["K"] % G == 0 and s["OW"] >= 4:
+                    src += ROW % dict(s, id=i, G=G); fn.append(f"conv_r{G}_{i}"); self.row[(n, G)] = f"conv_r{G}_{i}"
+        self.cuda.compile(src, fn, cache=os.path.join(HERE, ".ptx_" + hashlib.sha1(src.encode()).hexdigest()[:16]))
         self.spec = {n: f"conv_s{i}" for i, n in enumerate(names)}
 
     def conv(self, tactic, a, oname=None):
         """launch one convolution with the given implementation; `a` are the kernel arguments"""
         cu = self.cuda
         K, OH, OW, kh, kw = a[7], a[8], a[9], a[10], a[11]
+        if tactic.startswith("row"):
+            G = int(tactic[3:])
+            if (oname, G) in self.row:
+                return cu.launch(self.row[(oname, G)], (K // G) * OH * ((OW + 3) // 4), a[0], self.wrow[oname], a[2], a[3], block=64)
+            tactic = "direct4"
         if tactic == "spec" and oname in self.spec: return cu.launch(self.spec[oname], ((K + 3) // 4) * OH * OW, *a[:4])
         if tactic == "spec": tactic = "direct4"            # first pass of a process: the specialised kernels are built after it
         if tactic == "direct": cu.launch("conv2d", K * OH * OW, *a)
@@ -223,6 +295,12 @@ class Net:
         cu, T = self.cuda, {}
         self.bufs.setdefault("__in", cu.alloc(image.shape))
         T[self.inp] = cu.upload(image, self.bufs["__in"])
+        if self.tape is not None:                      # engine replay: the launches of a settled network are fixed
+            cu.replay(self.tape)
+            return cu.download(self.tape_out)
+        # record this pass when nothing can change any more: shapes, in-place concatenation and tactics are settled
+        settled = REPLAY and bool(self.shapes) and bool(self.spec) and (CONV != "auto" or all(n in self.plan for n in self.conv_shape))
+        if settled: cu.tape = []
         at = lambda n: {a.name: (list(a.ints) if a.ints else a.i) for a in n.attribute}
         for n in self.nodes:
             if id(n) in self.skip or n.op_type == "Constant": continue
@@ -240,6 +318,9 @@ class Net:
                     self.const.setdefault(n.input[1] + ".zero_bias", np.zeros(K, np.float32))
                 bias = n.input[2] if len(n.input) > 2 else n.input[1] + ".zero_bias"
                 cargs = (x, self.cdev(n.input[1]), self.cdev(bias), y, Cc, H, W, K, OH, OW, kh, kw, s, p, 1 if act else 0)
+                if K % 4 == 0 and oname not in self.wrow:   # weights for the row-tiled kernels: [K/4][C][kh][kw][4]
+                    self.const[n.input[1] + ".r4"] = np.ascontiguousarray(w.reshape(K // 4, 4, Cc, kh, kw).transpose(0, 2, 3, 4, 1))
+                    self.wrow[oname] = self.cdev(n.input[1] + ".r4")
                 self.conv_shape[oname] = dict(C=Cc, H=H, W=W, K=K, OH=OH, OW=OW, kh=kh, kw=kw, s=s, p=p, act=1 if act else 0)
                 tactic = CONV if CONV not in ("auto", "spec") else self.plan.get(oname)
                 if CONV == "spec": tactic = "spec" if self.spec else "direct4"
@@ -248,11 +329,13 @@ class Net:
                 elif CONV == "auto" and tactic is None:
                     # tactic selection: time every implementation of this layer on the device, keep the fastest
                     best = None
-                    for tc in TACTICS + ["spec"]:
+                    for tc in TACTICS + ["spec"] + [f"row{G}" for G in ROWS if (oname, G) in self.row]:
                         self.conv(tc, cargs, oname); cu.sync()
-                        t0 = time.perf_counter()
-                        for _ in range(3): self.conv(tc, cargs, oname)
-                        cu.sync(); dt = (time.perf_counter() - t0) / 3
+                        dt = 1e9                           # best of five batches of four: robust against a busy machine
+                        for _ in range(5):
+                            t0 = time.perf_counter()
+                            for _ in range(4): self.conv(tc, cargs, oname)
+                            cu.sync(); dt = min(dt, (time.perf_counter() - t0) / 4)
                         self.timing.setdefault(oname, {})[tc] = round(dt * 1e3, 3)
                         if best is None or dt < best[0]: best = (dt, tc)
                     tactic = self.plan[oname] = best[1]; self.plan_dirty = True
@@ -341,6 +424,7 @@ class Net:
                         self.place[i] = (o, off)
                     off += (self.shapes[i][ax] if i in self.shapes else self.const[i].shape[ax]) * tail
             self.bufs = {k: v for k, v in self.bufs.items() if k not in self.place}
+        if settled: self.tape, self.tape_out, cu.tape = cu.tape, T[self.out], None
         return cu.download(T[self.out])
 
 

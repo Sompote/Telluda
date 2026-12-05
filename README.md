@@ -52,7 +52,7 @@ machine, so only numbers from the same session compare.
 | Software doubles (`softfloat64`) | 0 mismatches in 20 million operand sets per operation | `daxpy` 1.4 ms, `dnorm` 4.8 ms for 4 M elements |
 | Granum (discrete elements) | CPU engine vs CUDA engine within 2.4e-3 on four impact benchmarks | 5.7x a 16-thread CPU at 23,599 particles |
 | Tellus3D (sparse Cholesky, 333,234 unknowns) | residual 1.1e-15 after refinement | factorisation 14.4 s vs 47.6 s on 16 CPU threads |
-| YOLOv8n inference | same 5 detections as ONNX Runtime | 35 ms/image; ONNX Runtime CPU 35-37 ms, PyTorch MPS 45 ms |
+| YOLOv8n inference | same 5 detections as ONNX Runtime | 13 ms/image; PyTorch MPS 39 ms, ONNX Runtime CPU 25-31 ms, PyTorch CPU 116 ms |
 | YOLOv8n fine-tuning | 126 gradients within 2e-5 of autograd | step 0.49-0.61 s vs 0.73-0.87 s PyTorch CPU (loaded machine) |
 
 ## Build
@@ -273,6 +273,13 @@ Not supported: symmetric indefinite matrices (consolidation), hybrid memory mode
 (104 launches per image instead of 156), per-layer timing of six convolution kernels with the fastest kept in
 `yolo/yolov8n.plan.json`, and one shape-specialised kernel per convolution layer.
 
+Two further steps brought the time from 35 ms to 13 ms per image. **Row tiling**: one thread computes four pixels
+of an output row for four or eight output channels, keeps the 16 or 32 sums in registers, and reads each input
+row segment once per input channel and kernel row. Threads are ordered channel-major, so a wave of threads shares
+its weights and reads consecutive input values. The packed four-channel layout of mobile inference engines was
+measured too and was slower on this card (`cargo run --release --example convbench`). **Launch replay**: once
+shapes and kernel choices are settled, the launch list of one inference is recorded and replayed.
+
 ```sh
 python3 -m venv --system-site-packages yolo/venv && yolo/venv/bin/pip install ultralytics onnxruntime "numpy<2"
 # the model and the test image are not in the repository: export them once with Ultralytics
@@ -282,13 +289,23 @@ yolo/venv/bin/python yolo/cuyolo.py 20          # CUYOLO_RETUNE=1 repeats the tu
 
 ![Convolution kernels compared, and four inference engines](docs/img/fig6_yolo.png)
 
-| Engine (640 x 640, medians of 20 images, one session) | Time per image |
+| Engine (640 x 640, quiet machine) | Time per image |
 |---|---|
-| Telluda, tuned plan | 34.7 to 36.0 ms |
-| ONNX Runtime 1.22, CPU | 34.9 to 36.9 ms |
-| PyTorch 2.2.2, MPS, same GPU | 44.7 ms |
-| PyTorch 2.2.2, CPU | 129 ms |
-| Telluda, one kernel for all layers | `direct4` 40-44 ms, `tiled` 56 ms, `direct` 95 ms |
+| Telluda, row tiling + replay (4 runs, medians of 50 images) | 12.5 to 13.3 ms |
+| ONNX Runtime 1.22, CPU (same 4 runs) | 24.8 to 30.6 ms |
+| Telluda before row tiling (specialised kernels) | 34.7 to 36.0 ms |
+
+| Engines taking turns in one process (medians of 60 images) | Time per image | Ratio |
+|---|---|---|
+| Telluda on the Radeon | 13.2 ms | 1.0 |
+| PyTorch 2.2.2, MPS, same GPU | 39.0 ms | 3.0 |
+| ONNX Runtime, CPU | 48.3 ms | 3.7 |
+| PyTorch 2.2.2, CPU, 8 threads | 116 ms | 8.8 |
+
+In the second table the two CPU engines slow each other down. The layers at 20 x 20 and 40 x 40 stay near 0.1 ms
+each whatever the kernel, which is why the result is 2.7 times and not more. Row tiling was also ported to the
+training kernels: the gradients stay correct, but the backward pass was slower with it (461 against 205 ms), so
+only the forward kernel uses it (`CUTRAIN_ROW_BWD=1` switches the gradient kernels on).
 
 Same five detections as ONNX Runtime on `bus.jpg`, boxes within 0.5 px, raw outputs within 3.2e-3.
 

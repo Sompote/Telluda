@@ -83,8 +83,8 @@ save(fig, "fig5_dss")
 
 # ---- YOLOv8n inference ---------------------------------------------------------------------------
 fig, (a1, a2) = plt.subplots(1, 2, figsize=(7.2, 2.7), gridspec_kw={"width_ratios": [1.25, 1], "wspace": 0.42})
-tac = ["direct", "direct16", "direct8", "tiled", "direct4", "specialised", "best per layer"]
-val = [81.0, 39.1, 36.8, 48.8, 31.5, 25.0, 21.1]
+tac = ["direct", "direct16", "direct8", "tiled", "direct4", "specialised", "row tiled, 8 ch", "row tiled, 4 ch", "best per layer"]
+val = [76.2, 37.2, 36.8, 46.5, 29.2, 21.2, 17.4, 11.8, 11.2]
 order = sorted(range(len(tac)), key=lambda i: -val[i])
 a1.set_xlim(0, 96); a1.set_ylim(len(tac) - 0.4, -0.75)
 a1.grid(axis="x", color=GRID, lw=0.5, zorder=0); a1.set_axisbelow(True)
@@ -93,9 +93,9 @@ for y, i in enumerate(order):
     a1.text(val[i] + 2.6, y - 0.06, f"{val[i]:.1f}", va="center", fontsize=6.8, color=INK, zorder=6)
 a1.set_yticks(range(len(tac))); a1.set_yticklabels([tac[i] for i in order], color=INK, fontsize=7); a1.tick_params(axis="y", length=0)
 a1.set_xlabel("Sum over the 64 convolution layers, each timed alone (ms)")
-eng = ["PyTorch\nCPU", "PyTorch\nMPS", "ONNX RT\nCPU", "Telluda\ntuned"]
-t = [129.0, 44.7, 35.7, 35.7]; cols = [BLUE, BLUE, BLUE, ORANGE]
-a2.set_xlim(-0.6, 3.6); a2.set_ylim(0, 185); yaxis(a2); floor(a2)
+eng = ["PyTorch\nCPU", "ONNX RT\nCPU", "PyTorch\nMPS", "Telluda\nrow tiled"]
+t = [116.0, 48.3, 39.0, 13.2]; cols = [BLUE, BLUE, BLUE, ORANGE]
+a2.set_xlim(-0.6, 3.6); a2.set_ylim(0, 170); yaxis(a2); floor(a2)
 for k, v in enumerate(t):
     bar3d(a2, k - 0.3, k + 0.3, 0, v, cols[k])
     a2.text(k, v + 7, f"{v:g}", ha="center", va="bottom", fontsize=6.8, color=INK, zorder=6)
