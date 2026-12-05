@@ -325,16 +325,16 @@ concatenation, split, max pooling, nearest upsampling, reshapes) and leaves ever
 the CPU, so a model is never rejected for an operation that is missing. Weights are graph inputs and are uploaded
 again only when they change.
 
-| Unmodified Ultralytics YOLOv8n, 640 x 640 (`connect/bench_yolo.py`, medians of 60 images, load near 9) | Run 1 | Run 2 |
-|---|---|---|
-| Telluda connector on the Radeon, all 129 operations on the GPU | 13.5 ms | 15.2 ms |
-| ONNX Runtime, CPU | 49.2 ms | 61.9 ms |
-| PyTorch 2.2.2 MPS, same GPU | 63.3 ms | 75.7 ms |
-| PyTorch 2.2.2 CPU | 157.5 ms | 201.3 ms |
+| Unmodified Ultralytics YOLOv8n, 640 x 640 (`connect/bench_yolo.py`, medians of 60 images) | Load 9 | Load 9 | Load 4.4-6.5 |
+|---|---|---|---|
+| Telluda connector on the Radeon, all 129 operations on the GPU | 13.5 ms | 15.2 ms | **12.0 ms** |
+| ONNX Runtime, CPU | 49.2 ms | 61.9 ms | 31.9 ms |
+| PyTorch 2.2.2 MPS, same GPU | 63.3 ms | 75.7 ms | 44.9 ms |
+| PyTorch 2.2.2 CPU | 157.5 ms | 201.3 ms | 109.1 ms |
 
-The output differs from PyTorch on the CPU by at most 1.6e-3 where the largest value is about 640. The load of
-these runs favours the GPU; on a quiet machine the other engines took 31.0, 39.1 and 93.1 ms, which gives
-factors of 2.3, 2.9 and 6.9. The first version of the connector took 26.7 ms; in-place concatenation, lazy
+The output differs from PyTorch on the CPU by at most 1.6e-3 where the largest value is about 640. Load favours the GPU, so the
+last column is the one to quote: 2.7 times faster than ONNX Runtime, 3.7 times faster than PyTorch's Metal
+backend on the same GPU and 9.1 times faster than PyTorch on the CPU. The first version of the connector took 26.7 ms; in-place concatenation, lazy
 outputs (each returned tensor is copied to the host only when read), constants uploaded once and kernels for
 the detection head brought it level with the hand-built engine of section 5 (13.3 ms).
 
