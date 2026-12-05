@@ -332,7 +332,7 @@ again only when they change.
 | PyTorch 2.2.2 MPS, same GPU | 63.3 ms | 75.7 ms | 44.9 ms |
 | PyTorch 2.2.2 CPU | 157.5 ms | 201.3 ms | 109.1 ms |
 
-The output differs from PyTorch on the CPU by at most 1.6e-3 where the largest value is about 640. Load favours the GPU, so the
+The output differs from PyTorch on the CPU by at most 1.6e-3 where the largest value is about 640. A later run at load 3.3-5.1 gave 12.3, 31.7, 42.8 and 101 ms. Load favours the GPU, so the
 last column is the one to quote: 2.7 times faster than ONNX Runtime, 3.7 times faster than PyTorch's Metal
 backend on the same GPU and 9.1 times faster than PyTorch on the CPU. The first version of the connector took 26.7 ms; in-place concatenation, lazy
 outputs (each returned tensor is copied to the host only when read), constants uploaded once and kernels for
@@ -343,7 +343,8 @@ the detection head brought it level with the hand-built engine of section 5 (13.
 | loss of the first step | 26.17862 in both |
 | 183 gradient tensors against PyTorch | largest relative difference 1.8e-5, median 5.5e-6 |
 | ten further SGD steps | both fall from 26.18 to 8.53 |
-| time per step, four runs | **191-278 ms through the connector, 383-658 ms in PyTorch on the CPU (2.0-2.4 times)** |
+| time per step, six runs | **191-278 ms through the connector, 383-658 ms in PyTorch on the CPU (2.0-2.4 times)** |
+| by phase, one run (connector / PyTorch CPU) | forward 57 / 146 ms, loss 36 / 30 ms, backward 99 / 293 ms, step 198 / 476 ms |
 
 | How the training step got there | Connector | PyTorch CPU, same run |
 |---|---|---|
