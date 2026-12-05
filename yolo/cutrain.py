@@ -14,7 +14,8 @@ SPREAD = int(os.environ.get("CUTRAIN_SPREAD", "4096"))   # threads aimed at per 
 # loops over the kernel window unroll. A thread keeps a 4 x 4 block of sums in registers and reads each row
 # segment of its large operand once. Reads past a row end are masked (the buffers carry a guard band).
 ROW = os.environ.get("CUTRAIN_ROW", "1") == "1"            # row-tiled forward convolution
-ROW_BWD = os.environ.get("CUTRAIN_ROW_BWD", "0") == "1"    # row-tiled gradient kernels (correct, measured slower: 461 against 205 ms)
+ROW_BWD = os.environ.get("CUTRAIN_ROW_BWD", "0") == "1"    # first row-tiled weight gradient (conv_bwd_wr, correct, measured slower)
+ROW_XG = os.environ.get("CUTRAIN_ROW_X", "1") == "1"        # row-tiled input gradient at stride one
 ROW_SRC = """
 // forward: 4 pixels of an output row by 4 output channels per thread
 extern "C" __global__ void conv_fwd_r%(KW)d%(S)d(const float* x, const float* w, const float* b, float* z, float* a, int N, int C, int H, int W,
@@ -93,7 +94,7 @@ ROW_X = """
 extern "C" __global__ void conv_bwd_xr%(KW)d(const float* dz, const float* w, float* dx, int N, int C, int H, int W, int K, int OH, int OW, int pad) {
     const int KH = %(KW)d, KW = %(KW)d, R = KW + 3;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int NT = W / 4, Q = H * NT, C4 = C / 4, P = OH * OW, J = C * KH * KW;
+    int NT = (W + 3) / 4, Q = H * NT, C4 = C / 4, P = OH * OW, J = C * KH * KW;
     if (idx >= N * C4 * Q) return;
     int q = idx %% Q, c0 = ((idx / Q) %% C4) * 4, n = idx / (Q * C4), iy = q / NT, ix = (q %% NT) * 4;
     float acc[4][4];
@@ -118,12 +119,144 @@ extern "C" __global__ void conv_bwd_xr%(KW)d(const float* dz, const float* w, fl
         }
     }
     for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) if (ix + i < W) dx[(((long long)n * C + c0 + j) * H + iy) * W + ix + i] += acc[i][j];
+}
+"""
+# input gradient of a 3 x 3 convolution with stride 2 and padding 1. Of the four pixels of a thread the even ones
+# receive the middle kernel column and the odd ones the two outer columns, all from three dz values of a row.
+ROW_X2 = """
+extern "C" __global__ void conv_bwd_xr32(const float* dz, const float* w, float* dx, int N, int C, int H, int W, int K, int OH, int OW, int pad) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int NT = W / 4, Q = H * NT, C4 = C / 4, P = OH * OW;
+    if (idx >= N * C4 * Q) return;
+    int q = idx % Q, c0 = ((idx / Q) % C4) * 4, n = idx / (Q * C4), iy = q / NT, ix = (q % NT) * 4;
+    float acc[4][4];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
+    int ob = ix / 2;
+    bool ok2 = ob + 2 < OW;
+    const float* dn = dz + (long long)n * K * P;
+    for (int k = 0; k < K; k++) {
+        const float* wk = w + ((long long)k * C + c0) * 9;
+        for (int ky = 0; ky < 3; ky++) {
+            int ty = iy + 1 - ky;
+            if (ty < 0 || (ty & 1) != 0) continue;
+            int oy = ty / 2;
+            if (oy >= OH) continue;
+            const float* dr = dn + ((long long)k * OH + oy) * OW + ob;
+            float r0 = dr[0], r1 = dr[1], r2 = dr[2];
+            r2 = ok2 ? r2 : 0.0f;
+            for (int j = 0; j < 4; j++) {
+                float w0 = wk[j * 9 + ky * 3], w1 = wk[j * 9 + ky * 3 + 1], w2 = wk[j * 9 + ky * 3 + 2];
+                acc[0][j] += r0 * w1;
+                acc[1][j] += r1 * w0 + r0 * w2;
+                acc[2][j] += r1 * w1;
+                acc[3][j] += r2 * w0 + r1 * w2;
+            }
+        }
+    }
+    for (int j = 0; j < 4; j++)
         for (int i = 0; i < 4; i++) dx[(((long long)n * C + c0 + j) * H + iy) * W + ix + i] += acc[i][j];
 }
 """
 ROW_KS = [(1, 1), (3, 1), (3, 2)]
-ROW_ALL = "".join(ROW_SRC % dict(KW=k, S=s) for k, s in ROW_KS) + "".join(ROW_X % dict(KW=k) for k in (1, 3))
-ROW_NAMES = [f"{b}{k}{s}" for k, s in ROW_KS for b in ("conv_fwd_r", "conv_bwd_wr")] + ["conv_bwd_xr1", "conv_bwd_xr3"]
+ROW_ALL = "".join(ROW_SRC % dict(KW=k, S=s) for k, s in ROW_KS) + "".join(ROW_X % dict(KW=k) for k in (1, 3)) + ROW_X2
+ROW_NAMES = [f"{b}{k}{s}" for k, s in ROW_KS for b in ("conv_fwd_r", "conv_bwd_wr")] + ["conv_bwd_xr1", "conv_bwd_xr3", "conv_bwd_xr32"]
+# Weight gradient with a block of sums in registers. For a 3 x 3 kernel one thread owns four output channels, one
+# input channel and all nine taps (36 sums) for one slice of rows, so a pixel costs 13 reads for 36 products where
+# conv_bwd_wp needs 45. For a 1 x 1 kernel a thread owns 4 x 4 channels (8 reads for 16 products). The input channel
+# runs fastest over the threads and the slice next, so a wave shares its dz reads.
+WT3 = """
+extern "C" __global__ void conv_bwd_wt3%(S)d(const float* x, const float* dz, float* part, int N, int C, int H, int W, int K, int OH, int OW,
+                                        int pad, int SL) {
+    const int S = %(S)d;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int K4 = K / 4, RW = N * OH, P = OH * OW;
+    if (idx >= K4 * C * (SL < 0 ? -SL : SL)) return;
+    // SL > 0: slices of rows, the input channel runs fastest. SL < 0: column mode with -SL = OW slices, a thread owns
+    // one output column and the column runs fastest, so the threads of a wave read consecutive addresses
+    int col = SL < 0; if (col) SL = -SL;
+    int c, sc, k0 = (idx / (C * SL)) * 4;
+    if (col) { sc = idx %% SL; c = (idx / SL) %% C; } else { c = idx %% C; sc = (idx / C) %% SL; }
+    int r0 = col ? 0 : (int)((long long)sc * RW / SL), r1 = col ? RW : (int)((long long)(sc + 1) * RW / SL);
+    int ox0 = col ? sc : 0, ox1 = col ? sc + 1 : OW;
+    float a00 = 0, a01 = 0, a02 = 0, a03 = 0, a10 = 0, a11 = 0, a12 = 0, a13 = 0, a20 = 0, a21 = 0, a22 = 0, a23 = 0;
+    float b00 = 0, b01 = 0, b02 = 0, b03 = 0, b10 = 0, b11 = 0, b12 = 0, b13 = 0, b20 = 0, b21 = 0, b22 = 0, b23 = 0;
+    float c00 = 0, c01 = 0, c02 = 0, c03 = 0, c10 = 0, c11 = 0, c12 = 0, c13 = 0, c20 = 0, c21 = 0, c22 = 0, c23 = 0;
+    for (int row = r0; row < r1; row++) {
+        int n = row / OH, oy = row - n * OH;
+        int iy = oy * S - pad;
+        bool ya = iy >= 0 && iy < H, yb = iy + 1 >= 0 && iy + 1 < H, yc = iy + 2 >= 0 && iy + 2 < H;
+        const float* xb = x + ((long long)n * C + c) * H * W - pad;
+        const float* xa = xb + (ya ? iy : 0) * W;
+        const float* xm = xb + (yb ? iy + 1 : 0) * W;
+        const float* xc = xb + (yc ? iy + 2 : 0) * W;
+        const float* d = dz + ((long long)n * K + k0) * P + oy * OW;
+        for (int ox = ox0; ox < ox1; ox++) {
+            float e0 = d[ox], e1 = d[P + ox], e2 = d[2 * P + ox], e3 = d[3 * P + ox];
+            int ix = ox * S;
+            bool m0 = ix >= pad && ix < W + pad, m1 = ix + 1 >= pad && ix + 1 < W + pad, m2 = ix + 2 >= pad && ix + 2 < W + pad;
+            float u0 = xa[ix], u1 = xa[ix + 1], u2 = xa[ix + 2];
+            float v0 = xm[ix], v1 = xm[ix + 1], v2 = xm[ix + 2];
+            float w0 = xc[ix], w1 = xc[ix + 1], w2 = xc[ix + 2];
+            u0 = (ya && m0) ? u0 : 0.0f; u1 = (ya && m1) ? u1 : 0.0f; u2 = (ya && m2) ? u2 : 0.0f;
+            v0 = (yb && m0) ? v0 : 0.0f; v1 = (yb && m1) ? v1 : 0.0f; v2 = (yb && m2) ? v2 : 0.0f;
+            w0 = (yc && m0) ? w0 : 0.0f; w1 = (yc && m1) ? w1 : 0.0f; w2 = (yc && m2) ? w2 : 0.0f;
+            a00 += u0 * e0; a01 += u0 * e1; a02 += u0 * e2; a03 += u0 * e3;
+            a10 += u1 * e0; a11 += u1 * e1; a12 += u1 * e2; a13 += u1 * e3;
+            a20 += u2 * e0; a21 += u2 * e1; a22 += u2 * e2; a23 += u2 * e3;
+            b00 += v0 * e0; b01 += v0 * e1; b02 += v0 * e2; b03 += v0 * e3;
+            b10 += v1 * e0; b11 += v1 * e1; b12 += v1 * e2; b13 += v1 * e3;
+            b20 += v2 * e0; b21 += v2 * e1; b22 += v2 * e2; b23 += v2 * e3;
+            c00 += w0 * e0; c01 += w0 * e1; c02 += w0 * e2; c03 += w0 * e3;
+            c10 += w1 * e0; c11 += w1 * e1; c12 += w1 * e2; c13 += w1 * e3;
+            c20 += w2 * e0; c21 += w2 * e1; c22 += w2 * e2; c23 += w2 * e3;
+        }
+    }
+    long long J = (long long)C * 9, o = ((long long)k0 * C + c) * 9;
+    float* p0 = part + o * SL + sc; float* p1 = p0 + J * SL; float* p2 = p1 + J * SL; float* p3 = p2 + J * SL;
+    p0[0] = a00; p0[SL] = a10; p0[2 * SL] = a20; p0[3 * SL] = b00; p0[4 * SL] = b10; p0[5 * SL] = b20; p0[6 * SL] = c00; p0[7 * SL] = c10; p0[8 * SL] = c20;
+    p1[0] = a01; p1[SL] = a11; p1[2 * SL] = a21; p1[3 * SL] = b01; p1[4 * SL] = b11; p1[5 * SL] = b21; p1[6 * SL] = c01; p1[7 * SL] = c11; p1[8 * SL] = c21;
+    p2[0] = a02; p2[SL] = a12; p2[2 * SL] = a22; p2[3 * SL] = b02; p2[4 * SL] = b12; p2[5 * SL] = b22; p2[6 * SL] = c02; p2[7 * SL] = c12; p2[8 * SL] = c22;
+    p3[0] = a03; p3[SL] = a13; p3[2 * SL] = a23; p3[3 * SL] = b03; p3[4 * SL] = b13; p3[5 * SL] = b23; p3[6 * SL] = c03; p3[7 * SL] = c13; p3[8 * SL] = c23;
+}
+"""
+WT1 = """
+extern "C" __global__ void conv_bwd_wt11(const float* x, const float* dz, float* part, int N, int C, int H, int W, int K, int OH, int OW,
+                                        int pad, int SL) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int K4 = K / 4, C4 = C / 4, RW = N * OH, P = OH * OW, HW = H * W;
+    int col = SL < 0; if (col) SL = -SL;
+    if (idx >= K4 * C4 * SL) return;
+    int c0, sc, k0 = (idx / (C4 * SL)) * 4;
+    if (col) { sc = idx % SL; c0 = ((idx / SL) % C4) * 4; } else { c0 = (idx % C4) * 4; sc = (idx / C4) % SL; }
+    int r0 = col ? 0 : (int)((long long)sc * RW / SL), r1 = col ? RW : (int)((long long)(sc + 1) * RW / SL);
+    int ox0 = col ? sc : 0, ox1 = col ? sc + 1 : OW;
+    float a00 = 0, a01 = 0, a02 = 0, a03 = 0, a10 = 0, a11 = 0, a12 = 0, a13 = 0, a20 = 0, a21 = 0, a22 = 0, a23 = 0, a30 = 0, a31 = 0, a32 = 0, a33 = 0;
+    for (int row = r0; row < r1; row++) {
+        int n = row / OH, oy = row - n * OH;
+        const float* xr = x + (((long long)n * C + c0) * H + oy) * W;
+        const float* d = dz + ((long long)n * K + k0) * P + oy * OW;
+        for (int ox = ox0; ox < ox1; ox++) {
+            float e0 = d[ox], e1 = d[P + ox], e2 = d[2 * P + ox], e3 = d[3 * P + ox];
+            float v0 = xr[ox], v1 = xr[HW + ox], v2 = xr[2 * HW + ox], v3 = xr[3 * HW + ox];
+            a00 += v0 * e0; a01 += v0 * e1; a02 += v0 * e2; a03 += v0 * e3;
+            a10 += v1 * e0; a11 += v1 * e1; a12 += v1 * e2; a13 += v1 * e3;
+            a20 += v2 * e0; a21 += v2 * e1; a22 += v2 * e2; a23 += v2 * e3;
+            a30 += v3 * e0; a31 += v3 * e1; a32 += v3 * e2; a33 += v3 * e3;
+        }
+    }
+    float* p0 = part + ((long long)k0 * C + c0) * SL + sc; float* p1 = p0 + (long long)C * SL; float* p2 = p1 + (long long)C * SL; float* p3 = p2 + (long long)C * SL;
+    p0[0] = a00; p0[SL] = a10; p0[2 * SL] = a20; p0[3 * SL] = a30;
+    p1[0] = a01; p1[SL] = a11; p1[2 * SL] = a21; p1[3 * SL] = a31;
+    p2[0] = a02; p2[SL] = a12; p2[2 * SL] = a22; p2[3 * SL] = a32;
+    p3[0] = a03; p3[SL] = a13; p3[2 * SL] = a23; p3[3 * SL] = a33;
+}
+"""
+REPLAY = os.environ.get("CUTRAIN_REPLAY", "1") == "1"      # replay recorded launch lists
+WT = os.environ.get("CUTRAIN_WT", "1") == "1"
+COL = os.environ.get("CUTRAIN_COL", "1") == "1"            # column mode of the register-block weight gradient
+ROW_ALL += WT3 % dict(S=1) + WT3 % dict(S=2) + WT1
+ROW_NAMES += ["conv_bwd_wt31", "conv_bwd_wt32", "conv_bwd_wt11"]
 KERNELS = ["conv_fwd", "silu_bwd", "conv_bwd_x", "conv_bwd_w", "conv_bwd_b", "add_fwd", "acc_add", "zero", "scatter_axis", "gather_axis",
            "scatter_acc", "gather_acc", "conv_bwd_wp", "conv_bwd_wq", "reduce_s", "conv_bwd_bp", "conv_bwd_x4", "maxpool_fwd", "maxpool_bwd", "upsample_fwd", "upsample_bwd", "sgd"]
 
@@ -189,8 +322,14 @@ class Engine:
                 kern, nth = ("conv_bwd_wq", K4 * ((C + 3) // 4) * kh * kw) if BLOCK else ("conv_bwd_wp", K4 * J)
                 wgeo = geo + ()
                 if ROW_BWD and row and kw > 1: kern, nth, wgeo = "conv_bwd_wr" + ks, (K // 4) * C * kh, (N, C, H, W, K, OH, OW, pad)
+                if WT and kh == kw == 3 and K % 4 == 0 and s in (1, 2): kern, nth, wgeo = f"conv_bwd_wt3{s}", (K // 4) * C, (N, C, H, W, K, OH, OW, pad)
+                if WT and kh == kw == 1 and s == 1 and pad == 0 and K % 4 == 0 and C % 4 == 0: kern, nth, wgeo = "conv_bwd_wt11", (K // 4) * (C // 4), (N, C, H, W, K, OH, OW, pad)
                 S = max(1, min(R, SPREAD // nth))
-                if S == 1: cu.launch(kern, nth, x.d, dz, p["gw"], *wgeo, 1)
+                if COL and kern.startswith("conv_bwd_wt"):
+                    part = self.buf(("pw", key), (K * J, OW))
+                    cu.launch(kern, nth * OW, x.d, dz, part, *wgeo, -OW, block=64)
+                    cu.launch("reduce_s", K * J, part, p["gw"], K * J, OW)
+                elif S == 1: cu.launch(kern, nth, x.d, dz, p["gw"], *wgeo, 1)
                 else:
                     part = self.buf(("pw", key), (K * J, S))
                     cu.launch(kern, nth * S, x.d, dz, part, *wgeo, S)
@@ -200,8 +339,10 @@ class Engine:
                 cu.launch("conv_bwd_bp", K * Sb, dz, pb, N, K, OH, OW, Sb)
                 cu.launch("reduce_s", K, pb, p["gb"], K, Sb)
                 if not x.leaf:
-                    if ROW_BWD and s == 1 and kh == kw and kw in (1, 3) and C % 4 == 0 and W % 4 == 0:
-                        cu.launch(f"conv_bwd_xr{kw}", N * (C // 4) * H * (W // 4), dz, p["w"], x.g, N, C, H, W, K, OH, OW, pad, block=64)
+                    if ROW_XG and s == 1 and kh == kw and kw in (1, 3) and C % 4 == 0 and W >= 4:
+                        cu.launch(f"conv_bwd_xr{kw}", N * (C // 4) * H * ((W + 3) // 4), dz, p["w"], x.g, N, C, H, W, K, OH, OW, pad, block=64)
+                    elif ROW_XG and s == 2 and kh == kw == 3 and pad == 1 and C % 4 == 0 and W % 4 == 0 and H % 2 == 0:
+                        cu.launch("conv_bwd_xr32", N * (C // 4) * H * (W // 4), dz, p["w"], x.g, N, C, H, W, K, OH, OW, pad, block=64)
                     else: cu.launch("conv_bwd_x4", N * ((C + 3) // 4) * H * W, dz, p["w"], x.g, *geo)
             else:
                 cu.launch("conv_bwd_w", K * C * kh * kw, x.d, dz, p["gw"], *geo)
@@ -270,22 +411,41 @@ class Engine:
 
     def forward(self, img):
         """img: numpy (N, 3, H, W). Returns the three head outputs as device variables."""
+        cu = self.cu
+        # replay: for a fixed input shape the launches of both passes are fixed, so they are recorded on the second
+        # step and launched from the list afterwards
+        if getattr(self, "_shape", None) != img.shape: self._shape, self._n, self._ft, self._bt = img.shape, 0, None, None
+        self._n += 1
+        if REPLAY and self._ft is not None:
+            cu.upload(img, self.bufs["in"]); cu.replay(self._ft); return self.outs
         self.tape, self.vars = [], []
         x = Var(self.cu.upload(img, self.buf("in", img.shape) if "in" in self.bufs and self.bufs["in"].shape == img.shape else None)); x.leaf = True
         self.bufs["in"] = x.d
+        rec = REPLAY and self._n == 2
+        if rec: cu.tape = []
         saved = []
         for m in self.net.model:
             if m.f != -1: x = saved[m.f] if isinstance(m.f, int) else [x if j == -1 else saved[j] for j in m.f]
             x = self.module(m, x)
             saved.append(x if m.i in self.net.save else None)
         self.outs = x
+        if rec: self._ft, cu.tape = cu.tape, None
         return x
 
     def backward(self, grads):
         """grads: gradients of the loss with respect to the head outputs (numpy)"""
+        cu = self.cu
+        if REPLAY and self._bt is not None:
+            cu.replay(self._bt[0])
+            for o, g in zip(self.outs, grads): cu.upload(g, o.g)
+            cu.replay(self._bt[1]); return
+        rec = REPLAY and self._ft is not None or (REPLAY and self._n == 2)
+        if rec: cu.tape = []
         for v in self.vars: self.cu.launch("zero", v.size, v.g, v.size)
+        if rec: zt, cu.tape = cu.tape, []
         for o, g in zip(self.outs, grads): self.cu.upload(g, o.g)
         for back in reversed(self.tape): back()
+        if rec: self._bt, cu.tape = (zt, cu.tape), None
 
     def step(self, lr, mu=0.9, wd=5e-4):
         sub = lambda k, off, n: Dev(self.A[k].ptr + 4 * off, (n,))

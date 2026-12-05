@@ -53,7 +53,7 @@ machine, so only numbers from the same session compare.
 | Granum (discrete elements) | CPU engine vs CUDA engine within 2.4e-3 on four impact benchmarks | 5.7x a 16-thread CPU at 23,599 particles |
 | Tellus3D (sparse Cholesky, 333,234 unknowns) | residual 1.1e-15 after refinement | factorisation 14.4 s vs 47.6 s on 16 CPU threads |
 | YOLOv8n inference | same 5 detections as ONNX Runtime | 13 ms/image; PyTorch MPS 39 ms, ONNX Runtime CPU 25-31 ms, PyTorch CPU 116 ms |
-| YOLOv8n fine-tuning | 126 gradients within 2e-5 of autograd | step 0.49-0.61 s vs 0.73-0.87 s PyTorch CPU (loaded machine) |
+| YOLOv8n fine-tuning | 126 gradients within 2e-5 of autograd | step 133-183 ms vs 437-750 ms PyTorch CPU |
 
 ## Build
 
@@ -304,9 +304,7 @@ yolo/venv/bin/python yolo/cuyolo.py 20          # CUYOLO_RETUNE=1 repeats the tu
 
 Under a load average near 28 the same comparison gave 48.9, 167, 207 and 719 ms, so the ratio to PyTorch on the
 same GPU held (3.0 quiet, 3.4 loaded) while the CPU ratios grew. In the second table the two CPU engines slow each other down. The layers at 20 x 20 and 40 x 40 stay near 0.1 ms
-each whatever the kernel, which is why the result is 2.7 times and not more. Row tiling was also ported to the
-training kernels: the gradients stay correct, but the backward pass was slower with it (461 against 205 ms), so
-only the forward kernel uses it (`CUTRAIN_ROW_BWD=1` switches the gradient kernels on).
+each whatever the kernel, which is why the result is 2.7 times and not more. The same principle rebuilt the training kernels (see section 6).
 
 Same five detections as ONNX Runtime on `bus.jpg`, boxes within 0.5 px, raw outputs within 3.2e-3.
 
@@ -315,6 +313,26 @@ Same five detections as ONNX Runtime on `bus.jpg`, boxes within 0.5 px, raw outp
 `yolo/cutrain.py` and `yolo/train.cu`: forward pass, backward pass and SGD update on the GPU; the YOLO loss is
 Ultralytics' own, evaluated on the host for the three head outputs. Batch normalisation is folded into the
 convolutions and frozen, so this fine-tunes a pretrained network and does not train from scratch.
+
+**Backward pass, rebuilt.** A profile of one step (launch list replayed by kernel family) showed the weight
+gradient at 94 of 118 ms. What limits it is how many separate memory regions one wave of 64 threads touches per
+load, not how many loads it makes: a register-block kernel with 3.5 times fewer loads gave no gain, while giving
+each thread one output column, so that a wave reads 64 consecutive values, gave 3.5 times.
+
+| Backward pass on the GPU (batch 4 at 320 x 320) | Time |
+|---|---|
+| sliced kernels, slice index fastest (before) | 118 ms (weight gradient 94, input gradient 23) |
+| weight index fastest, 16,384 threads | weight gradient 64 ms |
+| register block, input channel fastest | weight gradient 83 ms |
+| register block, one column per thread + row-tiled input gradient | 44-47 ms (weight gradient 27, input gradient 9) |
+
+| One training step (medians of 10 steps, 3 runs, load 4-14) | Forward | Backward | Loss (host) | Step |
+|---|---|---|---|---|
+| Telluda, new kernels + launch replay | 18-25 ms | 62-90 ms | 52-71 ms | 133-183 ms |
+| Telluda, earlier kernels (one run) | 73 ms | 184 ms | 91 ms | 350 ms |
+| PyTorch 2.2.2 CPU, 8 threads | 117-199 ms | 277-472 ms | 32-58 ms | 437-750 ms |
+
+Switches: `CUTRAIN_WT`, `CUTRAIN_COL`, `CUTRAIN_ROW_X`, `CUTRAIN_ROW`, `CUTRAIN_REPLAY` (all on), `CUTRAIN_SPREAD`.
 
 ```sh
 yolo/venv/bin/python yolo/check_train.py                               # forward and all 126 gradients vs PyTorch

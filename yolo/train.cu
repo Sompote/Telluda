@@ -197,7 +197,13 @@ extern "C" __global__ void conv_bwd_wp(const float* x, const float* dz, float* p
     int idx = IDX;
     int khw = kh * kw, J = C * khw, K4 = (K + 3) / 4, R = N * OH, P = OH * OW;
     if (idx >= K4 * J * S) return;
+    // the weight index runs fastest: the threads of a wave share their slice of rows, hence their dz reads, and read
+    // neighbouring x values; with WP_OLD_ORDER the slice index runs fastest (the first version, measured slower)
+#ifndef WP_OLD_ORDER
+    int j = idx % J, sc = (idx / J) % S, k0 = (idx / (S * J)) * 4;
+#else
     int sc = idx % S, j = (idx / S) % J, k0 = (idx / (S * J)) * 4;
+#endif
     int c = j / khw, r = j - c * khw, ky = r / kw, kx = r - ky * kw;
     int k1 = k0 + 1 < K ? k0 + 1 : k0, k2 = k0 + 2 < K ? k0 + 2 : k0, k3 = k0 + 3 < K ? k0 + 3 : k0;
     int r0 = (int)((long long)sc * R / S), r1 = (int)((long long)(sc + 1) * R / S);
