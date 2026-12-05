@@ -341,13 +341,23 @@ the detection head brought it level with the hand-built engine of section 5 (13.
 | Training the same model, unmodified, batch 4 at 320 x 320 (`connect/test_yolo_train.py`) | Result |
 |---|---|
 | loss of the first step | 26.17862 in both |
-| 183 gradient tensors against PyTorch | largest relative difference 1.96e-5, median 4.6e-6 |
-| eight further SGD steps | both fall from 26.18 to 9.62 |
-| time per step | **973 ms through the connector, 483 ms in PyTorch on the CPU** |
+| 183 gradient tensors against PyTorch | largest relative difference 1.8e-5, median 5.5e-6 |
+| ten further SGD steps | both fall from 26.18 to 8.53 |
+| time per step, four runs | **191-278 ms through the connector, 383-658 ms in PyTorch on the CPU (2.0-2.4 times)** |
 
-Training is correct but slower than the CPU today: batch normalisation in training mode and the gradients of
-the convolution and of batch normalisation have no kernels yet, so 737 of the 1,022 gradient operations run on
-the CPU and every layer crosses between the devices. Other limits: the graph is captured by running the model
+| How the training step got there | Connector | PyTorch CPU, same run |
+|---|---|---|
+| gradients and batch norm on the CPU | 973 ms | 483 ms |
+| values saved for the gradient kept in device memory | 484 ms | 281 ms |
+| kernels for batch norm (training mode), its gradient, the convolution gradient, pooling gradient | 276 ms | 301 ms |
+| gradients copied to the host in one transfer; one kernel for the SiLU gradient | 242 ms | 359 ms |
+| upsampling and its gradient as kernels | 191 ms | 383 ms |
+| one shared parameter buffer, weights read in PyTorch's layout | 216-278 ms | 492-658 ms |
+
+All tensor operations of the forward and the gradient graph now run on the GPU. One restriction: the gradient
+must be computed before the same model runs forward again, because saved activations stay in device memory and
+are overwritten by the next forward pass (`TELLUDA_TORCH_RESIDENT=0` switches this off, at half the speed).
+Other limits: the graph is captured by running the model
 once per input shape, so data-dependent Python branches are frozen. `torch.compile(model, backend="telluda")`
 is registered as well, but PyTorch 2.2's own tracer returns wrong values for Ultralytics' SPPF and C2f blocks
 with every backend (it mis-traces `list.extend(generator)`), which is why `telluda_torch.compile` exists.

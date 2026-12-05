@@ -40,3 +40,8 @@ print("losses PyTorch:  ", " ".join(f"{v:.4f}" for v in LB))
 for name, v in (("Telluda connector", a), ("PyTorch CPU", b)):
     print(f"  {name:18s} forward {v[0]:7.1f} ms | loss {v[1]:6.1f} | backward {v[2]:7.1f} | update {v[3]:5.1f} | step {v.sum():7.1f} ms")
 print(f"load {os.getloadavg()[0]:.1f}; running mean of the first batch norm differs by {(model.model[0].bn.running_mean - ref.model[0].bn.running_mean).abs().max().item():.2e}")
+if telluda_torch.PROFILE:
+    n = steps + 1; tot = 0.0
+    print("profile of the connector, ms per step (each step synchronised):")
+    for k, v in sorted(telluda_torch.profile.items(), key=lambda kv: -kv[1])[:14]: print(f"  {k:40s} {v / n * 1e3:7.2f}"); tot += v
+    print(f"  sum of all labels {sum(telluda_torch.profile.values()) / n * 1e3:.1f}")
