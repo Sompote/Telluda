@@ -302,7 +302,8 @@ yolo/venv/bin/python yolo/cuyolo.py 20          # CUYOLO_RETUNE=1 repeats the tu
 | ONNX Runtime, CPU | 48.3 ms | 3.7 |
 | PyTorch 2.2.2, CPU, 8 threads | 116 ms | 8.8 |
 
-In the second table the two CPU engines slow each other down. The layers at 20 x 20 and 40 x 40 stay near 0.1 ms
+Under a load average near 28 the same comparison gave 48.9, 167, 207 and 719 ms, so the ratio to PyTorch on the
+same GPU held (3.0 quiet, 3.4 loaded) while the CPU ratios grew. In the second table the two CPU engines slow each other down. The layers at 20 x 20 and 40 x 40 stay near 0.1 ms
 each whatever the kernel, which is why the result is 2.7 times and not more. Row tiling was also ported to the
 training kernels: the gradients stay correct, but the backward pass was slower with it (461 against 205 ms), so
 only the forward kernel uses it (`CUTRAIN_ROW_BWD=1` switches the gradient kernels on).
