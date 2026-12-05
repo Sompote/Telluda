@@ -7,7 +7,7 @@ LX, LY, TH = 15.9, 6.8, 0.62
 X0, BW, GAPX = 2.7, 3.05, 0.2               # blocks start right of a free channel that carries the arrows
 layers = [(0.0, "#d6d6d6", "4   Hardware, through Apple Metal and host threads"),
           (4.15, "#c2d8f5", "3   Telluda core"),
-          (9.35, "#c2d8f5", "2   CUDA interfaces that Telluda exports"),
+          (9.35, "#c2d8f5", "2   Connection points: CUDA interfaces and a PyTorch backend"),
           (13.5, "#d6d6d6", "1   Host programs, unmodified")]
 for z, col, name in layers:
     box(ax, 0, 0, z, LX, LY, TH, col, zo=1)
@@ -18,9 +18,9 @@ G, Wc = "#f4f4f4", "#e6f0fd"
 xk = lambda k: X0 + (BW + GAPX) * k
 wide = 2 * BW + GAPX
 for k, (lab, sub, sym) in enumerate((("Granum", "discrete elements", sym_spheres), ("Tellus3D", "3D finite elements", sym_mesh()),
-                                     ("YOLOv8", "inference, training", sym_bbox), ("CUDA programs", "own kernels", sym_code))):
+                                     ("PyTorch", "YOLOv8, unmodified", sym_bbox), ("CUDA programs", "own kernels", sym_code))):
     block(ax, xk(k), 2.4, top(3), BW, G, lab, sub, sym)
-for k, (lab, sub) in enumerate((("Driver API", "launch, memory"), ("NVRTC", "CUDA C to PTX"), ("CUDA runtime", "malloc, memcpy"), ("cuDSS", "sparse direct solver"))):
+for k, (lab, sub) in enumerate((("Driver API", "launch, memory, runtime"), ("cuDSS", "sparse direct solver"), ("PyTorch backend", "graph to kernels"), ("NVRTC", "CUDA C to PTX"))):
     block(ax, xk(k), 2.4, top(2), BW, Wc, lab, sub, sym_plug)
 block(ax, xk(0), 0.35, top(1), wide, Wc, "Linear device memory", "pointer = offset; GPU copy + host mirror", sym_memory, BD=1.2)
 block(ax, xk(2), 0.35, top(1), wide, Wc, "Job router", "idle cores, measured kernel speeds", sym_fork(), BD=1.2)
@@ -34,7 +34,7 @@ def down(x, z0, z1, col=INK, label=None, dy=0.0):
     a, b = P(x, 0, z0), P(x, 0, z1)
     arrow(ax, a, b, col)
     if label: ax.text(a[0] + 0.2, (a[1] + b[1]) / 2 + dy, label, fontsize=6.0, color=MUTED, va="center", ha="left", zorder=9, linespacing=1.25)
-down(0.55, layers[3][0] - 0.1, top(2) + 0.12, label="CUDA calls,\nkernel source,\nmatrices")
+down(0.55, layers[3][0] - 0.1, top(2) + 0.12, label="CUDA calls,\nmatrices,\ntensor graphs")
 down(0.55, layers[2][0] - 0.1, top(1) + 0.12, label="PTX,\ndevice pointers,\nlaunches")
 down(0.4, layers[1][0] - 0.1, top(0) + 0.12, BLUE, "pipeline\ndispatch", 0.85)
 down(1.5, layers[1][0] - 0.1, top(0) + 0.12, ORANGE, "worker\nthreads", -0.85)
