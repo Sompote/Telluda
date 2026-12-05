@@ -1,24 +1,43 @@
 # Telluda
 
-Telluda runs CUDA programs on an Intel-based Mac. It is one dynamic library that exports the CUDA driver
-interface, NVRTC, part of the CUDA runtime and part of cuDSS, and executes the work on the Mac's own GPU
-through Apple Metal, or on idle CPU cores. The host program is not changed.
+Telluda connects programs written for NVIDIA GPUs to the GPU of an Intel-based Mac, without changes inside
+them. A program plugs in at one of three points:
 
-It is written in Rust (about 4,300 lines, with the Metal and C kernels) and was developed and measured on one
-machine: a 16-inch MacBook Pro, Intel Core i9-9880H, 32 GB, Radeon Pro 5500M 8 GB, macOS 14.4.1.
-It is a research prototype that covers what four test workloads needed, not a complete CUDA.
+| Connection point | For programs that ... | Example here | What the user changes |
+|---|---|---|---|
+| CUDA driver interface, NVRTC, CUDA runtime | bring their own CUDA kernels | Granum, discrete elements | nothing (library path) |
+| cuDSS interface | call NVIDIA's sparse direct solver | Tellus3D, finite elements | nothing (library path) |
+| PyTorch backend `telluda_torch` | are PyTorch models | Ultralytics YOLOv8n | one line: `model = telluda_torch.compile(model)` |
+
+The first two are one dynamic library in Rust that is reachable under NVIDIA's library names; it translates PTX
+kernels into Metal Shading Language and carries its own sparse Cholesky solver. The third is a Python package
+that runs the graph of an unmodified model as CUDA kernels through the first. Work runs on the Mac's GPU through
+Apple Metal, or on idle CPU cores.
 
 ![Overall benchmark: Granum, Tellus3D and YOLOv8n through Telluda against the same programs on the CPU](docs/img/fig0_overview.png)
 
-Three unmodified programs on a Radeon Pro 5500M against themselves on the CPU: Granum (discrete elements) 5.7 times,
-Tellus3D (finite elements, sparse factorisation) 3.3 times, YOLOv8n inference 8.2 times and a YOLOv8n training step
-2.4 times. The paper built around this benchmark is `paper/manu2.pdf`; `paper/manu.pdf` is the earlier arrangement.
+| Program, unchanged inside | Connection point | On the CPU | Through Telluda | Ratio | Agreement with the CPU run |
+|---|---|---|---|---|---|
+| Granum, 23,599 particles | CUDA driver interface | 2.26 M particle-steps/s (16 threads) | 12.8 M | 5.7 | within 2.4e-3 on four impact benchmarks |
+| Tellus3D, 333,234 unknowns | cuDSS | 47.6 s | 14.4 s (factorisation) | 3.3 | residual 1.1e-15 after refinement |
+| YOLOv8n inference, 640 x 640 | PyTorch backend | 101 ms | 12.3 ms | 8.2 | within 1.6e-3 of a largest value of 640 |
+| YOLOv8n training step, batch 4 at 320 x 320 | PyTorch backend | 476 ms | 198 ms | 2.4 | 183 gradient tensors within 1.8e-5 |
+
+Read these with four qualifications. The CPU is the reference because it is what these programs otherwise use
+on this machine, not because it is the strongest competitor: Granum's own wgpu engine reaches 23.0 M
+particle-steps/s, ONNX Runtime runs the exported network in 31.7 ms and PyTorch's Metal backend in 42.8 ms.
+The sparse factorisation is about 70 times slower than NVIDIA's solver on a current NVIDIA card. The training
+ratio was measured under load and is expected nearer 1.5 to 2 on an idle machine. Everything was measured on
+one machine: a 16-inch MacBook Pro, Intel Core i9-9880H, 32 GB, Radeon Pro 5500M 8 GB, macOS 14.4.1.
+
+This is a research prototype that covers what the tested programs needed, not a complete CUDA. The paper is
+[`paper/manu2.pdf`](paper/manu2.pdf), "Telluda: connecting CUDA, cuDSS and PyTorch programs to Apple Metal".
 
 ![Architecture of Telluda in four layers](docs/img/fig_arch.png)
 
-*Unmodified host programs (layer 1) call the CUDA interfaces that Telluda exports (layer 2). The core
-(layer 3) translates kernels, keeps device memory, supplies double precision and a sparse solver, and routes
-every launch. The work runs on the Metal GPU or on host cores (layer 4).*
+*Unmodified host programs (layer 1) plug into the connection points (layer 2): the CUDA interfaces that Telluda
+exports and the PyTorch backend. The core (layer 3) translates kernels, keeps device memory, supplies double
+precision and a sparse solver, and routes every launch. The work runs on the Metal GPU or on host cores (layer 4).*
 
 ## Contents
 
@@ -26,6 +45,7 @@ every launch. The work runs on the Metal GPU or on host cores (layer 4).*
 - [Results at a glance](#results-at-a-glance)
 - [Build](#build)
 - [Using it with a CUDA program](#using-it-with-a-cuda-program)
+- [Using it with a PyTorch model](#using-it-with-a-pytorch-model)
 - [How it works](#how-it-works)
 - [Workloads and benchmarks](#workloads-and-benchmarks)
 - [Settings](#settings)
@@ -42,8 +62,9 @@ every launch. The work runs on the Metal GPU or on host cores (layer 4).*
 | ships its own CUDA kernels as PTX and calls the driver API | yes | PTX is translated to Metal |
 | compiles CUDA C at run time through NVRTC (Granum) | yes | clang (NVPTX target) behind the NVRTC entry points |
 | calls cuDSS for a sparse SPD solve (Tellus3D) | yes | Telluda's own sparse Cholesky behind the cuDSS interface |
-| is written as CUDA kernels driven from Python (the YOLOv8 programs in `yolo/`) | yes | driver API through `ctypes` |
-| needs PyTorch's CUDA backend, cuDNN, cuBLAS, TensorRT | **no** | closed NVIDIA libraries; no macOS CUDA build of PyTorch exists |
+| is an unmodified PyTorch model (Ultralytics YOLOv8n), inference or training | yes | `telluda_torch.compile(model)`: the model's graph runs as CUDA kernels |
+| is written as CUDA kernels driven from Python (the kernel-study programs in `yolo/`) | yes | driver API through `ctypes` |
+| expects `device="cuda"` inside PyTorch, or cuDNN, cuBLAS, TensorRT | **no** | closed NVIDIA libraries; no macOS CUDA build of PyTorch exists (use the backend above) |
 | needs double-precision `sin`, `exp`, `log`, `pow` in a kernel | **no** | not implemented |
 | needs calls to non-inlined device functions | **no** | kernels must inline fully |
 
@@ -58,8 +79,9 @@ machine, so only numbers from the same session compare.
 | Software doubles (`softfloat64`) | 0 mismatches in 20 million operand sets per operation | `daxpy` 1.4 ms, `dnorm` 4.8 ms for 4 M elements |
 | Granum (discrete elements) | CPU engine vs CUDA engine within 2.4e-3 on four impact benchmarks | 5.7x a 16-thread CPU at 23,599 particles |
 | Tellus3D (sparse Cholesky, 333,234 unknowns) | residual 1.1e-15 after refinement | factorisation 14.4 s vs 47.6 s on 16 CPU threads |
-| YOLOv8n inference | same 5 detections as ONNX Runtime | 13 ms/image; PyTorch MPS 39 ms, ONNX Runtime CPU 25-31 ms, PyTorch CPU 116 ms |
-| YOLOv8n fine-tuning | 126 gradients within 2e-5 of autograd | step 133-183 ms vs 437-750 ms PyTorch CPU |
+| YOLOv8n, unmodified, through the PyTorch backend: inference | output within 1.6e-3 of PyTorch CPU | 12.0-12.3 ms/image; ONNX Runtime CPU 31.7 ms, PyTorch MPS 42.8 ms, PyTorch CPU 101 ms |
+| YOLOv8n, unmodified, through the PyTorch backend: training | 183 gradient tensors within 1.8e-5 | step 191-278 ms vs 383-658 ms PyTorch CPU (2.0-2.4 times) |
+| Kernel study: YOLOv8n rewritten as a CUDA program (`yolo/`) | same 5 detections as ONNX Runtime; 126 gradients within 2e-5 | inference 12.6-13.3 ms; training step 133-183 ms |
 
 ## Build
 
@@ -119,6 +141,27 @@ Entry points that exist: `cuInit`, `cuDeviceGet*`, `cuCtxCreate/Destroy/Synchron
 `cudaMalloc/Free/Memcpy/DeviceSynchronize`; `cudssCreate/ConfigCreate/DataCreate/MatrixCreateCsr/MatrixCreateDn/Execute/DataGet`.
 Stream capture and graphs return "not supported". Two extensions report on Telluda itself:
 `telludaLastError(buf, len)` and `telludaRouterStats(buf, len)`.
+
+## Using it with a PyTorch model
+
+PyTorch for macOS has no CUDA build, so a PyTorch program never calls a CUDA library. `telluda_torch` is the
+route by which it reaches Telluda: it takes the graph that PyTorch produces for a model and runs it as kernels.
+
+```python
+import sys; sys.path.insert(0, "/path/to/telluda/connect")
+import telluda_torch
+model = telluda_torch.compile(model)     # the model object, its loss and the optimiser stay as they are
+```
+
+```sh
+cd yolo                                              # the folder with yolov8n.pt (see section 5 for the venv)
+venv/bin/python ../connect/bench_yolo.py 12          # inference against PyTorch CPU, PyTorch MPS, ONNX Runtime
+venv/bin/python ../connect/test_yolo_train.py 10     # training steps against PyTorch CPU, with a gradient check
+TELLUDA_TORCH_VERBOSE=1 venv/bin/python ../connect/test_yolo_infer.py   # reports what runs on the GPU and on the CPU
+```
+
+Operations without a kernel stay in PyTorch on the CPU, so a model is never rejected. For training, compute the
+gradient before the same model runs forward again (saved activations stay in device memory).
 
 ## How it works
 
@@ -272,7 +315,7 @@ Grid Laplacians (nested dissection, second factorisation):
 Not supported: symmetric indefinite matrices (consolidation), hybrid memory mode, factors above one Metal buffer
 (3.5 GB). With AMD ordering the real matrix needs 4.0 GB and does not fit; with METIS it needs 2.0 GB.
 
-### 5. YOLOv8n inference
+### 5. Kernel study: YOLOv8n rewritten as a CUDA program (ablation)
 
 `yolo/cuyolo.py` runs YOLOv8n from its ONNX export without PyTorch: 234 operations of 14 kinds as CUDA C kernels
 (`yolo/kernels.cu`), launched from Python. Three methods are taken from TensorRT: fusion and memory planning
@@ -314,7 +357,7 @@ each whatever the kernel, which is why the result is 2.7 times and not more. The
 
 Same five detections as ONNX Runtime on `bus.jpg`, boxes within 0.5 px, raw outputs within 3.2e-3.
 
-### Connector for PyTorch: `telluda_torch`
+### PyTorch backend `telluda_torch`: the unmodified YOLOv8n (main result)
 
 `connect/telluda_torch` plugs Telluda into existing PyTorch programs without changes inside them. The model, the
 loss and the data pipeline stay as they are; one line hands the model to the backend:
@@ -371,7 +414,7 @@ with every backend (it mis-traces `list.extend(generator)`), which is why `tellu
 PyTorch for macOS has no CUDA build, so this connector is the route by which PyTorch programs reach Telluda.
 `TELLUDA_TORCH_VERBOSE=1` reports what runs where and `TELLUDA_TORCH_PROFILE=1` times the steps.
 
-### 6. YOLOv8n fine-tuning
+### 6. Kernel study: gradient kernels for training (ablation)
 
 `yolo/cutrain.py` and `yolo/train.cu`: forward pass, backward pass and SGD update on the GPU; the YOLO loss is
 Ultralytics' own, evaluated on the host for the three head outputs. Batch normalisation is folded into the
@@ -468,7 +511,10 @@ Observed on the Radeon Pro 5500M under macOS 14.4.1; each first showed up as wro
 - Router: barrier kernels are GPU-only; a launch is split only with the shared buffer and without atomics; allocation
   tracking assumes kernels reach memory through their arguments; math functions differ in the last bits by route.
 - Sparse solver: positive definite only; double precision by refinement; solves on the host; needs METIS for large 3D meshes.
-- YOLO: one model, one image for inference, eight images for training, frozen batch normalisation.
+- PyTorch backend: one tested model; a small set of operations on the GPU (others fall back to the CPU); data-dependent
+  Python branches are frozen at the first run; the gradient must be taken before the next forward pass; a full
+  Ultralytics `train` or `predict` command has not been run through it, only the model, the loss and the optimiser.
+- Kernel study (`yolo/`): one model, one image for inference, eight images for training, frozen batch normalisation.
 - Intel UHD 630: contended 64-bit and float atomics timed out in an early build and were not retested.
 - One Granum run returned wrong wall forces on a build that was correct in 17 later runs; never reproduced or explained.
 
@@ -483,8 +529,10 @@ Observed on the Radeon Pro 5500M under macOS 14.4.1; each first showed up as wro
 | `shaders/softfloat64.h`, `shaders/cpu_prelude.h` | software doubles (C++ and Metal); prelude that compiles Metal source as C++ |
 | `include/` | `cuda.h` subset for host programs, `telluda_cuda.h` for kernel source |
 | `kernels/`, `tests/`, `examples/` | test kernels, GPU and softfloat tests, small benchmarks and tools |
-| `granum/`, `tellus3d/`, `yolo/` | the three application workloads and their launch scripts |
-| `paper/` | manuscript (`manu.tex`, `manu.pdf`), figure scripts, benchmark data; `paper/build.sh` rebuilds it |
+| `connect/telluda_torch/` | the PyTorch backend (graph planner, kernels, gradient kernels); `connect/*.py` are its tests and benchmarks |
+| `granum/`, `tellus3d/` | launch scripts for the two connected simulation codes |
+| `yolo/` | the stand-alone YOLOv8n programs of the kernel study (ablation) |
+| `paper/` | manuscripts (`manu2.tex`/`manu2.pdf` current, `manu.tex`/`manu.pdf` earlier arrangement), figure scripts, benchmark data; `paper/build.sh` rebuilds both |
 | `docs/img/` | the figures used on this page |
 
 Not in the repository: `toolchain/` (LLVM), `target/` folders, `yolo/venv`, the YOLO model files and test image,
@@ -493,9 +541,12 @@ Granum source copy (`granum/dem`).
 
 ## Paper
 
-`paper/manu.pdf`: "Telluda: running CUDA programs on Apple Metal" (draft of 4 December 2026). The
-figures on this page are generated by `paper/make_figs.py` and `paper/make_arch.py`; `paper/data/` holds the
-benchmark outputs behind them.
+[`paper/manu2.pdf`](paper/manu2.pdf): "Telluda: connecting CUDA, cuDSS and PyTorch programs to Apple Metal"
+(draft of 5 December 2026, version 2). It opens with the overall benchmark, presents the three connected programs
+as the main results, and reports the job router and the stand-alone kernel studies as ablation studies. Its 32
+references were checked against Crossref and arXiv. `paper/manu.pdf` is the earlier arrangement of the same
+material. The figures on this page are generated by `paper/make_overview.py`, `paper/make_figs.py` and
+`paper/make_arch.py`; `paper/data/` holds the benchmark outputs behind them.
 
 ## License
 
