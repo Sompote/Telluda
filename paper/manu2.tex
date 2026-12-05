@@ -2,6 +2,8 @@
 \usepackage[margin=2.2cm]{geometry}
 \usepackage{graphicx,booktabs,amsmath,microtype,caption,listings,xcolor,hyperref,authblk,float}
 \usepackage[T1]{fontenc}
+\usepackage{algorithm,algpseudocode}
+\algrenewcommand\algorithmicrequire{\textbf{Input:}}\algrenewcommand\algorithmicensure{\textbf{Output:}}
 \usepackage{newtxtext,newtxmath}
 \captionsetup{font=small,labelfont=bf}
 \hypersetup{colorlinks=true,linkcolor=black,citecolor=black,urlcolor=black}
@@ -9,12 +11,9 @@
 \setlength{\parskip}{0.35em}
 
 \title{\textbf{Telluda: connecting CUDA, cuDSS and PyTorch programs to Apple Metal}}
-\author[a,*]{Sompote Youwai}
-\author[a]{Kosit Jariyatatsakorn}
-\author[a]{Thawatwong Phatsak}
-\author[a]{Tipok Kitkobsin}
-\affil[a]{AI Research Group, Department of Civil Engineering, King Mongkut's University of Technology Thonburi, Bangkok, Thailand}
-\affil[*]{Corresponding author: Sompote Youwai}
+\author{Sompote Youwai$^{\mathrm{a},*}$, Kosit Jariyatatsakorn$^{\mathrm{a}}$, Thawatwong Phatsak$^{\mathrm{a}}$ and Tipok Kitkobsin$^{\mathrm{a}}$}
+\affil{\normalsize $^{\mathrm{a}}$\textit{AI Research Group, Department of Civil Engineering,}\\ \textit{King Mongkut's University of Technology Thonburi, Bangkok, Thailand}}
+\affil{\small $^{*}$Corresponding author}
 \date{Draft of 5 December 2026, version 2}
 
 \begin{document}
@@ -39,7 +38,7 @@ CUDA \cite{nickolls2008} is the most widely used programming model for scientifi
 
 Several projects run CUDA code on other hardware, but none of them targets Metal. ZLUDA \cite{zluda} loads in place of the CUDA driver library and translates PTX for AMD and Intel GPUs under Windows and Linux, and it relies on backends that address memory with real pointers and support 64-bit floating point. chipStar \cite{chipstar} compiles CUDA and HIP source into programs that depend on OpenCL and SPIR-V. Both approaches assume features that Metal does not offer. Metal Shading Language \cite{msl} has no \texttt{double} type, no pointers that can be stored in memory, no \texttt{goto}, and only 32-bit integer atomics, and OpenCL on macOS is deprecated and frozen at version~1.2. A CUDA layer for Metal therefore has to solve four problems that the existing layers do not face, which are memory addressing, double precision, control flow and wide atomics.
 
-This paper describes Telluda, a library written in Rust that solves these four problems, and it treats the library as a connector. The rule of the design is that the host program is not changed inside, so the work lies in meeting each program at the point where it already hands its computation to something else. Three such points are served. A CUDA program hands over kernels and launches through the driver interface, and Telluda exports that interface on Metal. A program whose GPU work is a call into a closed NVIDIA library, which no translator can run, finds Telluda's own sparse direct solver behind the cuDSS interface. A PyTorch program cannot reach either of these, because PyTorch for macOS is built without CUDA and never calls a CUDA library, so the third point is PyTorch's own extension mechanism for compiler backends, through which the graph of an unmodified model is run as CUDA kernels on the same driver interface. The contribution is the combination of a linear device memory model, exact software double precision, a structuring pass for PTX control flow and a lock design that tolerates asynchronous GPU writes, the three connection points built on them, a job router that sends each launch to the GPU or to the host cores that are idle at that moment, and a measured account of what limits kernels on a wave-based desktop GPU reached in this way. To our knowledge no earlier work runs PTX on Metal, although we did not survey unpublished or closed projects. The paper is organised around the connector. Section~2 gives the overall benchmark of the three connected programs, which Figure~\ref{fig:overview} summarises, Sections~3 to 5 describe the architecture, the verification and the main results, and Section~6 collects as ablation studies the measurements that explain where the speed comes from, namely the routing of launches, the kernels developed on a stand-alone network program and the successive measures in the connector. The library is verified on the software arithmetic, on individual kernels, and on three unmodified programs, which are the discrete element code Granum, the finite element code Tellus3D and the YOLOv8n model of the Ultralytics package.
+This paper describes Telluda, a library written in Rust that solves these four problems, and it treats the library as a connector. The rule of the design is that the host program is not changed inside, so the work lies in meeting each program at the point where it already hands its computation to something else. Three such points are served. A CUDA program hands over kernels and launches through the driver interface, and Telluda exports that interface on Metal. A program whose GPU work is a call into a closed NVIDIA library, which no translator can run, finds Telluda's own sparse direct solver behind the cuDSS interface. A PyTorch program cannot reach either of these, because PyTorch for macOS is built without CUDA and never calls a CUDA library, so the third point is PyTorch's own extension mechanism for compiler backends, through which the graph of an unmodified model is run as CUDA kernels on the same driver interface. The contribution is the combination of a linear device memory model, exact software double precision, a structuring pass for PTX control flow and a lock design that tolerates asynchronous GPU writes, the three connection points built on them, a job router that sends each launch to the GPU or to the host cores that are idle at that moment, and a measured account of what limits kernels on a wave-based desktop GPU reached in this way. To our knowledge no earlier work runs PTX on Metal, although we did not survey unpublished or closed projects. The paper is organised around the connector. Section~2 gives the overall benchmark of the three connected programs, which Figure~\ref{fig:overview} summarises, Sections~3 to 5 describe the architecture, the verification and the main results, and Section~6 collects as ablation studies the measurements that explain where the speed comes from, namely the routing of launches, the kernels developed on a stand-alone network program and the successive measures in the connector. Appendix~\ref{sec:pseudo} gives pseudocode for the planner of the PyTorch backend, the pairing of the forward and gradient graphs, the two central kernels and the job router. The library is verified on the software arithmetic, on individual kernels, and on three unmodified programs, which are the discrete element code Granum, the finite element code Tellus3D and the YOLOv8n model of the Ultralytics package.
 
 \section{Overall benchmark}
 \label{sec:overview}
@@ -578,6 +577,133 @@ Programs can be connected to Apple Metal without changes inside them at three po
 \section*{Code and data}
 
 The library, the test kernels, the benchmark outputs behind Table~\ref{tab:chung} and the scripts for the figures are in the project folder \texttt{telluda} (sources in \texttt{src}, data in \texttt{paper/data}). The PyTorch connector and its tests are in \texttt{connect}, and the stand-alone YOLOv8n programs of the kernel study and their kernels are in \texttt{yolo}.
+
+\appendix
+\section{Pseudocode}
+\label{sec:pseudo}
+
+This appendix states the five procedures on which the results rest, in the form in which they are implemented. Algorithms~\ref{alg:plan} and~\ref{alg:pair} belong to the PyTorch backend (\texttt{connect/telluda\_torch}), Algorithms~\ref{alg:row} and~\ref{alg:col} are the two kernels of the kernel study that the backend launches, written for one thread, and Algorithm~\ref{alg:route} is the job router of the core (\texttt{src/rt.rs}).
+
+\begin{algorithm}[H]
+\caption{Planning one graph between the GPU and the CPU (run once per graph)}
+\label{alg:plan}
+\begin{algorithmic}[1]
+\Require graph $G$ of tensor operations in execution order, with the shape of every value
+\Ensure a list of steps that later calls execute
+\For{each node $v$ of $G$ in order}
+  \If{$v$ is an input of the graph} mark $v$ as present on the host
+  \ElsIf{all inputs of $v$ are constants, or $v$ creates a fixed tensor} evaluate $v$ now and mark it constant
+  \ElsIf{$v$ starts a known pattern} \Comment{convolution, batch norm, activation; the seven operations of the SiLU gradient}
+     \State emit one kernel launch for the pattern and let its other nodes name the same value
+  \ElsIf{a kernel exists for $v$ and its shapes qualify}
+     \For{each input $u$ of $v$ that is not in device memory}
+        \State upload $u$ now if it is constant, otherwise add an upload step
+     \EndFor
+     \State allocate the output of $v$, inside the buffer of a later concatenation if $v$ was placed there
+     \State add the launch to the current run of launches
+  \Else \Comment{no kernel: PyTorch computes $v$ on the CPU}
+     \State close the current run of launches
+     \State add a download step for each input of $v$ that is only in device memory
+     \State add a host step that calls the operation of $v$
+  \EndIf
+\EndFor
+\For{each output $o$ of $G$}
+  \If{$o$ is saved for the gradient graph only} leave it in device memory (Algorithm~\ref{alg:pair})
+  \ElsIf{$o$ is small, or a gradient} copy it into the packed buffer, which is downloaded once
+  \ElsIf{the outputs form a tuple that the caller may read in part} download $o$ when it is first read
+  \Else\ add a download step for $o$
+  \EndIf
+\EndFor
+\State \Return the steps; a call first uploads the range of parameters whose version changed, then runs the steps
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[H]
+\caption{Pairing the gradient graph with the forward graph (training)}
+\label{alg:pair}
+\begin{algorithmic}[1]
+\Require forward graph $F$, already planned, with outputs $o_1,\dots,o_m$; gradient graph $B$ with saved inputs $p_1,\dots,p_k$ followed by the incoming gradients
+\Ensure $B$ reads saved values from device memory; $F$ stops copying them to the host
+\For{$i = 1,\dots,k$} \Comment{the saved inputs of $B$ are the last $k$ outputs of $F$, in order}
+  \State $s \gets o_{m-k+i}$
+  \If{$s$ is in device memory in $F$}
+     \State let $p_i$ use the device buffer of $s$
+     \If{$s$ is not also among $o_1,\dots,o_{m-k}$} mark $s$ as resident \EndIf
+  \ElsIf{$s$ is a constant of $F$} make $p_i$ a constant with the same value \Comment{index tensors}
+  \ElsIf{$s$ is a parameter of $F$} let $p_i$ use the place of $s$ in the parameter buffer of $F$
+  \Else\ $p_i$ stays a host input
+  \EndIf
+\EndFor
+\State when $F$ runs, a resident output is returned to PyTorch as an uninitialised tensor of its shape and is not downloaded
+\State when $B$ runs, it must run before $F$ runs again, because $F$ reuses the buffers
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[H]
+\caption{Row-tiled convolution, one thread (kernel size $k$, stride $s$, padding $p$)}
+\label{alg:row}
+\begin{algorithmic}[1]
+\Require input $x[n,c,y,x']$, weights $w[j,c,k_y,k_x]$, bias $b[j]$; thread index $t$
+\Ensure output $y$ for four pixels of one row and four output channels
+\State decode $t$ into image $n$, channel group $j_0$, output row $o_y$ and first pixel $o_x$ \Comment{the pixel runs fastest over the threads}
+\State $a[i][j] \gets b[j_0+j]$ for $i,j \in \{0,\dots,3\}$ \Comment{sixteen sums in registers}
+\State $r_{\max} \gets 3s + k$; \quad $m[q] \gets$ whether column $o_x s - p + q$ lies inside the image, for $q < r_{\max}$
+\For{each input channel $c$}
+  \For{$k_y = 0,\dots,k-1$}
+     \If{row $o_y s - p + k_y$ lies outside the image} \textbf{continue} \EndIf
+     \State read $r[q] \gets x[n,c,\,o_y s - p + k_y,\,o_x s - p + q]$ for $q < r_{\max}$, and set $r[q] \gets 0$ where $m[q]$ is false
+     \For{$k_x = 0,\dots,k-1$}
+        \For{$j = 0,\dots,3$}
+           \State $\omega \gets w[j_0+j,c,k_y,k_x]$
+           \State $a[i][j] \gets a[i][j] + r[k_x + i s]\,\omega$ for $i = 0,\dots,3$
+        \EndFor
+     \EndFor
+  \EndFor
+\EndFor
+\State write $y[n,j_0+j,o_y,o_x+i] \gets \mathrm{act}(a[i][j])$ for all $i,j$
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[H]
+\caption{Weight gradient of a $3\times3$ convolution in column mode, one thread, and the reduction}
+\label{alg:col}
+\begin{algorithmic}[1]
+\Require input $x$, gradient $g$ of the convolution output, both of the forward pass; thread index $t$
+\Ensure partial sums $P$; a second kernel adds them into the weight gradient
+\State decode $t$ into channel group $j_0$, input channel $c$ and output column $o_x$ \Comment{the column runs fastest over the threads}
+\State $a[k_y][k_x][j] \gets 0$ for $k_y,k_x \in \{0,1,2\}$, $j \in \{0,\dots,3\}$ \Comment{thirty-six sums in registers}
+\For{each image $n$ and output row $o_y$}
+  \State $e[j] \gets g[n,j_0+j,o_y,o_x]$ for $j = 0,\dots,3$
+  \For{$k_y, k_x \in \{0,1,2\}$}
+     \State $v \gets x[n,c,\,o_y s - p + k_y,\,o_x s - p + k_x]$, or $0$ outside the image
+     \State $a[k_y][k_x][j] \gets a[k_y][k_x][j] + v\,e[j]$ for $j = 0,\dots,3$
+  \EndFor
+\EndFor
+\State $P[j_0+j,c,k_y,k_x,o_x] \gets a[k_y][k_x][j]$ for all $k_y,k_x,j$
+\Statex \textbf{Reduction} (one thread per weight): $\partial L/\partial w[j,c,k_y,k_x] \gets \sum_{o_x} P[j,c,k_y,k_x,o_x]$
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[H]
+\caption{Job router: where one kernel launch runs}
+\label{alg:route}
+\begin{algorithmic}[1]
+\Require kernel $f$ with learned rates $\rho_{\mathrm{gpu}}$ and $\rho_{\mathrm{cpu}}$ (threads per second, the latter per core), amount of work $W$ in threads, allocations that the launch may touch
+\Ensure the device for this launch
+\If{$f$ has no host build (it uses barriers)} \Return GPU \EndIf
+\State $B_{\mathrm{gpu}} \gets$ bytes of the touched allocations that are current only on the host; $B_{\mathrm{cpu}} \gets$ bytes current only on the GPU
+\If{$W < 2^{16}$} \Return the device where the data already is \EndIf
+\State $n \gets$ host cores idle now, from the tick counters of the system, less a reserve of one
+\If{$n = 0$} \Return GPU \EndIf
+\If{$f$ has fewer than three timed runs on the GPU} \Return GPU, timed \EndIf
+\If{$f$ has fewer than three timed runs on the CPU} \Return CPU with $n$ threads, timed \EndIf
+\State $t_{\mathrm{gpu}} \gets B_{\mathrm{gpu}} / (\beta H) + W / \rho_{\mathrm{gpu}}$; \quad $t_{\mathrm{cpu}} \gets B_{\mathrm{cpu}} / (\beta H) + W / (n\,\rho_{\mathrm{cpu}})$ \Comment{copy rate $\beta$; a move is spread over $H = 16$ launches}
+\State choose the CPU if $t_{\mathrm{cpu}} < 0.9\, t_{\mathrm{gpu}}$, otherwise the GPU
+\If{this is every 64th timed launch of $f$ and the two times are within a factor of eight} choose the other device \EndIf
+\State copy the stale allocations to the chosen device, run, and mark them current there only
+\State update the rate of the chosen device: the best of the first three samples, then $0.7\,\rho + 0.3\,\rho_{\mathrm{new}}$
+\end{algorithmic}
+\end{algorithm}
 
 \begin{thebibliography}{99}\small
 \bibitem{nickolls2008} Nickolls J, Buck I, Garland M, Skadron K. Scalable parallel programming with CUDA. \emph{ACM Queue} 2008;6(2):40--53. doi:10.1145/1365490.1365500.
