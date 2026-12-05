@@ -369,10 +369,10 @@ model = telluda_torch.compile(model)        # an unmodified torch.nn.Module, e.g
 
 ![Flow of the PyTorch backend](docs/img/fig_connflow.png)
 
-*Back row, once per graph: the model's graph is captured and every operation is planned. Middle row: each
+*Layer 1, once per graph: the model's graph is captured and every operation is planned. Layer 2: each
 operation becomes a kernel, part of a fused pattern, a constant uploaded once, or stays in PyTorch on the CPU.
-Front row, every call: changed weights are uploaded, the launch list runs on the GPU, saved values stay there,
-and outputs are copied when read.*
+Layer 3, every call: new weights are uploaded, the launch list runs on the GPU, saved values stay there, and
+outputs are copied when read.*
 
 PyTorch gives the backend the graph of tensor operations of the model, and in training also the graph of its
 gradient. The backend runs the operations it has kernels for on the GPU through Telluda's CUDA driver interface
