@@ -1,0 +1,613 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx,booktabs,amsmath,microtype,caption,listings,xcolor,hyperref,authblk,float}
+\usepackage[T1]{fontenc}
+\usepackage{newtxtext,newtxmath}
+\captionsetup{font=small,labelfont=bf}
+\hypersetup{colorlinks=true,linkcolor=black,citecolor=black,urlcolor=black}
+\lstset{basicstyle=\ttfamily\footnotesize,columns=fullflexible,keepspaces=true,frame=single,framerule=0.3pt,rulecolor=\color{gray},xleftmargin=2pt,xrightmargin=2pt,aboveskip=6pt,belowskip=6pt}
+\setlength{\parskip}{0.35em}
+
+\title{\textbf{Telluda: a connector from CUDA and PyTorch programs to Apple Metal}}
+\author{Sompote Youwai}
+\affil{Department of Civil Engineering, King Mongkut's University of Technology Thonburi, Bangkok, Thailand}
+\date{Draft of 5 December 2026, version 2}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent CUDA programs, and PyTorch programs that expect a GPU, cannot use the graphics processor of an Intel-based Mac, because NVIDIA no longer supports macOS and PyTorch for macOS has no CUDA build. This paper presents Telluda, a connector that lets such programs run on the Mac's own GPU without changes inside them. A host program plugs in at one of three points. A CUDA program finds the driver interface under its usual names, and its PTX kernels are translated into Metal Shading Language. A program that calls NVIDIA's sparse solver finds a Cholesky solver behind the cuDSS interface. A PyTorch program adds one line, after which the graph of tensor operations of its unmodified model runs as CUDA kernels through the same driver interface. Four decisions make the translation work: one Metal buffer is the device address space, double precision is computed exactly on 64-bit integers, unstructured branches are rebuilt into loops, and wide atomics use a lock that tolerates asynchronous GPU writes. On a Radeon Pro 5500M the software doubles matched hardware in 20 million operand sets per operation, the discrete element code Granum agreed with its CPU engine within $2.4\times10^{-3}$ and ran 5.7 times faster than 16 threads, and Tellus3D factorised a matrix of 333,234 unknowns in 14.4~s against 47.6~s. The unmodified Ultralytics YOLOv8n model ran through the PyTorch backend in 12.3~ms per image, with every operation on the GPU, 8.2 times faster than PyTorch on the CPU and 2.6 times faster than ONNX Runtime, after a kernel study showed that this GPU is bound by the number of memory regions that one wave of threads touches. Training the same model through the connector reproduced all 183 gradient tensors and was 2.0 to 2.4 times faster than PyTorch on the CPU. All results come from one machine, without comparison against NVIDIA hardware.
+\end{abstract}
+
+\noindent\textbf{Keywords:} CUDA; Metal; PyTorch; compiler backend; PTX; binary translation; software floating point; convolution kernels; discrete element method
+
+\section{Introduction}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig0_overview.pdf}
+\caption{Overall benchmark: three programs, unchanged inside, on an Intel-based Mac with a Radeon Pro 5500M. Each pair of bars compares the program on the CPU (reference, height 1) with the same program connected to the GPU through Telluda, and the label gives the measured value. Granum is connected at the CUDA driver interface, Tellus3D at the cuDSS interface and YOLOv8n at the PyTorch backend. The symbols are those of Figure~\ref{fig:arch}, and the depth of the bars is decoration.}
+\label{fig:overview}
+\end{figure}
+
+CUDA \cite{nickolls2008} is the most widely used programming model for scientific computing on graphics processors, and a large body of simulation code in geotechnical and structural engineering is written against it. A CUDA program needs an NVIDIA GPU and an NVIDIA driver, and neither exists on a current Mac. NVIDIA's last macOS release was CUDA~10.2 for macOS~10.13, whereas Intel-based Macs since about 2015 ship with AMD or Intel GPUs that only Apple's Metal interface can drive. A researcher who develops a CUDA solver on such a machine must therefore send every test, however small, to a remote NVIDIA machine, which slows the edit and test cycle and costs rental time.
+
+Several projects run CUDA code on other hardware, but none of them targets Metal. ZLUDA \cite{zluda} loads in place of the CUDA driver library and translates PTX for AMD and Intel GPUs under Windows and Linux, and it relies on backends that address memory with real pointers and support 64-bit floating point. chipStar \cite{chipstar} compiles CUDA and HIP source into programs that depend on OpenCL and SPIR-V. Both approaches assume features that Metal does not offer. Metal Shading Language \cite{msl} has no \texttt{double} type, no pointers that can be stored in memory, no \texttt{goto}, and only 32-bit integer atomics, and OpenCL on macOS is deprecated and frozen at version~1.2. A CUDA layer for Metal therefore has to solve four problems that the existing layers do not face, which are memory addressing, double precision, control flow and wide atomics.
+
+This paper describes Telluda, a library written in Rust that solves these four problems, and it treats the library as a connector. The rule of the design is that the host program is not changed inside, so the work lies in meeting each program at the point where it already hands its computation to something else. Three such points are served. A CUDA program hands over kernels and launches through the driver interface, and Telluda exports that interface on Metal. A program whose GPU work is a call into a closed NVIDIA library, which no translator can run, finds Telluda's own sparse direct solver behind the cuDSS interface. A PyTorch program cannot reach either of these, because PyTorch for macOS is built without CUDA and never calls a CUDA library, so the third point is PyTorch's own extension mechanism for compiler backends, through which the graph of an unmodified model is run as CUDA kernels on the same driver interface. The contribution is the combination of a linear device memory model, exact software double precision, a structuring pass for PTX control flow and a lock design that tolerates asynchronous GPU writes, the three connection points built on them, a job router that sends each launch to the GPU or to the host cores that are idle at that moment, and a measured account of what limits kernels on a wave-based desktop GPU reached in this way. To our knowledge no earlier work runs PTX on Metal, although we did not survey unpublished or closed projects. The paper is organised around the connector. Section~2 gives the overall benchmark of the three connected programs, which Figure~\ref{fig:overview} summarises, Sections~3 to 5 describe the architecture, the verification and the main results, and Section~6 collects as ablation studies the measurements that explain where the speed comes from, namely the routing of launches, the kernels developed on a stand-alone network program and the successive measures in the connector. The library is verified on the software arithmetic, on individual kernels, and on three unmodified programs, which are the discrete element code Granum, the finite element code Tellus3D and the YOLOv8n model of the Ultralytics package.
+
+\section{Overall benchmark}
+\label{sec:overview}
+
+The measure of a connector is what unchanged programs gain from it, so the results are stated first. Three programs from three fields were connected, each at a different point, and each was compared with itself on the CPU of the same machine, a 16-inch MacBook Pro with an Intel Core i9-9880H and a Radeon Pro 5500M. Table~\ref{tab:overview} and Figure~\ref{fig:overview} give the outcome. Granum, a discrete element code with its own CUDA kernels, ran 5.7 times faster through the driver interface than on 16 CPU threads. Tellus3D, a finite element code that calls NVIDIA's sparse solver, factorised its stiffness matrix 3.3 times faster through the cuDSS interface than with its own CPU solver. The YOLOv8n model of the Ultralytics package, with one line added to the script that calls it, ran 8.2 times faster in inference and 2.4 times faster in a training step through the PyTorch backend than in PyTorch on the CPU. In every case the results agreed with the CPU run within the precision that single-precision arithmetic allows, as the last column records.
+
+\begin{table}[H]
+\centering\small
+\caption{Overall benchmark on the test machine. Each program is compared with itself on the CPU. The discrete element value is the throughput of the engine in million particle-steps per second, and the other values are times.}
+\label{tab:overview}
+\begin{tabular}{p{2.3cm}p{2.3cm}p{2.0cm}rrrp{3.3cm}}
+\toprule
+Program & Connection point & Change inside & CPU & Telluda & Ratio & Agreement with the CPU run \\
+\midrule
+Granum, discrete elements, 23,599 particles & CUDA driver interface & none in the kernels & 2.26 & 12.8 & 5.7 & within $2.4\times10^{-3}$ on four impact benchmarks \\
+Tellus3D, finite elements, 333,234 unknowns & cuDSS interface & none & 47.6~s & 14.4~s & 3.3 & residual $1.1\times10^{-15}$ after refinement \\
+YOLOv8n inference, $640\times640$ & PyTorch backend & one line in the script & 101~ms & 12.3~ms & 8.2 & within $1.6\times10^{-3}$ of a largest value of 640 \\
+YOLOv8n training step, batch 4 at $320\times320$ & PyTorch backend & one line in the script & 476~ms & 198~ms & 2.4 & 183 gradient tensors within $1.8\times10^{-5}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Four qualifications belong beside these numbers, and the later sections give their detail. The CPU is the reference because it is what these programs otherwise use on this machine, and it is not the strongest competitor in every row: Granum has a second GPU engine written directly for Metal-class interfaces that reaches 23.0 million particle-steps per second, ONNX Runtime on the CPU runs the exported network in 31.7~ms, and PyTorch's own Metal backend runs it in 42.8~ms, so the connector's margin over the best alternative is 2.6 in inference and none for Granum. The sparse factorisation is about 70 times slower than NVIDIA's solver on a current NVIDIA card. The training ratio was measured under a load average near 9, which slows the CPU more than the GPU, and we expect 1.5 to 2 on an idle machine. Finally, all values come from one machine and mostly from a few runs. What the table establishes is therefore that one library connects three unchanged programs of different kinds to a GPU that none of them could use, with correct results and a gain of 2.4 to 8.2 over the CPU, and the rest of the paper explains how.
+
+\section{Architecture}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.94\textwidth]{fig_arch.pdf}
+\caption{Architecture of Telluda in four layers. Unmodified host programs (layer 1) plug into the connection points of layer 2, which are the CUDA interfaces that Telluda exports under their usual names and a backend for PyTorch. The core (layer 3) translates kernels, keeps device memory, supplies double precision and a sparse solver, and routes each launch. The work runs on the Metal GPU or on host cores (layer 4). Blue marks the parts that belong to Telluda, and the symbol on each block is explained in Section~3.}
+\label{fig:arch}
+\end{figure}
+
+Telluda is organised as the four layers of Figure~\ref{fig:arch}, and the rule that fixes the design is that nothing above the second layer changes. A host program is built for CUDA and stays as it is, so every difference between an NVIDIA system and a Mac has to be absorbed below the interfaces that the program calls. The figure is read from the top, the arrows on its left show what passes from one layer to the next, and each block carries a symbol of what it does.
+
+The first layer holds the host programs that were run in this work. Granum, shown by particles, is a discrete element code that brings its own CUDA kernels. Tellus3D, shown by a mesh, is a finite element code that gives its GPU work to NVIDIA's sparse solver. The PyTorch block, shown by detection boxes, stands for models that are built and trained with PyTorch, here the YOLOv8n model of the Ultralytics package, and the last block stands for the small CUDA programs that test single features and for the stand-alone network program in which the convolution kernels were developed. These programs hand over their work in three different forms, as kernels with launches, as a matrix for a closed library, and as a graph of tensor operations, and the layers below must serve all three.
+
+The second layer is the set of connection points, each drawn as a socket because a program plugs into it. Telluda is one dynamic library that is also reachable under the file names of four NVIDIA libraries. The driver interface, together with the allocation and copy calls of the CUDA runtime, loads modules, allocates device memory and launches kernels. The cuDSS interface accepts a sparse matrix and returns the solution of a linear system. NVRTC compiles CUDA~C to PTX at run time, which Telluda does by calling clang. The PyTorch backend is the one connection point that is not an NVIDIA interface. It is a small Python package that receives the graph of a model from PyTorch and executes it by compiling kernels through NVRTC and launching them through the driver interface, so it is itself a client of the other sockets and adds nothing to the core. What crosses from the first layer to the second is therefore calls and kernel source, matrices, and tensor graphs.
+
+The third layer is the core, and it holds the six parts that the remaining subsections of this section describe. Four of them stand in the back row of the figure. The translator, shown by an arrow, turns PTX into Metal source. The structuring pass, shown by a loop, rebuilds loops and blocks from the branches of PTX, because Metal has no unstructured jump. The software arithmetic, shown by the sign, exponent and mantissa fields of a 64-bit word, computes IEEE double precision on integers, because Metal has no \texttt{double}. The sparse Cholesky solver, shown by the pattern of a triangular factor, does the work behind the cuDSS interface. The two parts in the front row serve all the others. The linear device memory, shown by one row of cells with a marked offset, is the single address space in which a CUDA pointer is a byte offset, kept as a copy in GPU memory and a mirror in host memory. The job router, shown by a fork, decides for every launch whether it runs on the GPU or on idle host cores, from the number of idle cores and the speed it has measured for that kernel. PTX, device pointers and launches pass from the second layer to the third.
+
+The fourth layer is the hardware. The GPU is reached through Metal as compute pipelines that are dispatched over the grid of a launch, and the host cores are reached through worker threads that run the same translated kernel source built as C++. Two external tools are used and neither is part of the library, clang with the NVPTX target for the step from CUDA~C to PTX and METIS for the ordering in the sparse solver. Because the layers meet only at the interfaces of the second layer and at the two forms of execution of the fourth, a part of the core can be replaced without touching a host program, which is how the control-flow scheme, the memory model and the gradient kernels were each changed during this work.
+
+\subsection{Path of a kernel}
+
+Figure~\ref{fig:pipeline} follows one kernel through these layers. The host program calls the driver interface (\texttt{cuInit}, \texttt{cuMemAlloc}, \texttt{cuModuleLoadData}, \texttt{cuLaunchKernel} and related functions), which Telluda exports from a dynamic library under the names that CUDA programs expect. A module arrives as PTX text. When the program instead compiles CUDA~C at run time, the library also exports the NVRTC entry points, which call clang with the NVPTX target of LLVM \cite{lattner2004} and return PTX. The translator parses the PTX, rebuilds its control flow and emits one Metal kernel function per PTX entry point, and Metal compiles this source into compute pipelines. A launch then becomes one Metal dispatch in which a CUDA block maps to a Metal thread group and the CUDA grid maps to the thread-group grid.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig1_pipeline.pdf}
+\caption{Path of a CUDA program through Telluda. Blue boxes are parts of the library. The translator emits one source, which Metal compiles for the GPU and the host compiler builds as C++ for the CPU, and the router places each launch on one of the two. The host program and its kernel source are not modified.}
+\label{fig:pipeline}
+\end{figure}
+
+We chose PTX as the input, not CUDA source, because PTX is small and regular whereas CUDA~C is full C++. One translator of about 900 lines then serves every front end that emits PTX, and the C++ language itself is left to clang. PTX is also the level at which kernel parameters, shared memory and special registers such as the thread index have a fixed and documented form \cite{ptx}.
+
+\subsection{Linear device memory}
+
+A CUDA kernel receives raw 64-bit pointers, adds offsets to them, and may store them in memory and load them again. Metal passes buffers to a kernel as separate arguments and does not let a kernel keep a pointer in memory. Telluda resolves this by allocating one private Metal buffer as the entire device address space. A device pointer is a byte offset into this buffer, an allocator hands out ranges of it, and every PTX load or store becomes an access at \texttt{heap + address}. Pointer arithmetic, pointers inside structures and pointers passed between kernels then need no special treatment, because they are ordinary integers.
+
+Shared memory and the per-thread stack live in separate Metal arrays (thread-group and thread storage), so their addresses carry a tag in the two highest bits. A PTX instruction that names its address space is translated to a direct access, and a generic instruction tests the tag at run time. Each kernel declares only the spaces it uses, so a kernel without shared or stack memory pays nothing for the test.
+
+All accesses go through 32-bit words (or bytes for narrow types) and are bit-cast to the PTX type. An earlier version cast the address to a pointer of the PTX type, and the Metal compiler then treated a 32-bit integer store and a float load of the same bytes as unable to overlap, which is the strict aliasing rule of C++. The single word type removes this hazard, and a 64-bit access costs two word accesses. The model has one clear limit, which is that the heap cannot exceed the largest Metal buffer, 3.5~GB on the tested AMD GPU.
+
+\subsection{Exact double precision}
+
+Scientific kernels use double precision and Metal Shading Language has no such type. Telluda keeps every \texttt{f64} value as its IEEE~754 \cite{ieee754} bit pattern in a 64-bit integer and computes with software routines that follow the structure of Berkeley SoftFloat \cite{softfloat}. The routines cover addition, subtraction, multiplication, division, square root, fused multiply-add, the ordered and unordered comparisons, and conversion to and from 32-bit floats and 32- and 64-bit integers in four rounding modes, all with round-to-nearest-even results. The fused multiply-add matters in practice because CUDA compilers contract $a\,b+c$ by default, and it is computed exactly from the 106-bit product in two 64-bit words.
+
+We preferred exact arithmetic over the faster pair-of-floats representation \cite{dekker1971}, because the purpose of a local run is to predict what the NVIDIA run will compute. Exact arithmetic makes each double-precision operation reproduce the IEEE result bit for bit, whereas a float pair gives about 44 mantissa bits and results that differ in the last digits. The source file is valid both as C++ and as Metal Shading Language, so the code tested on the CPU is the code that runs on the GPU. Single precision uses the native Metal \texttt{float}, with the fast-math option of the Metal compiler turned off.
+
+\subsection{Structured control flow}
+
+PTX expresses control flow with labels and conditional branches, and Metal has only structured statements. The first version of the translator used the standard fallback, a dispatch loop in which a variable holds the next block and a \texttt{switch} inside \texttt{while (true)} selects it. This was correct on small kernels but failed in two ways on real ones, as Section~\ref{sec:metal} reports, so the translator now rebuilds structured code.
+
+The pass splits the PTX body into basic blocks, computes dominators with the iterative algorithm of Cooper et al.\ \cite{cooper2001} and finds natural loops from the back edges. It then lays the blocks out so that every loop is contiguous with its header first, by a depth-first ordering in which each inner loop is treated as one node. A loop becomes \texttt{while (true) \{ ... break; \}} and a back edge becomes \texttt{continue}. Every forward branch that is not a fall-through targets the end of a \texttt{do \{ ... \} while (false);} scope, which opens at the start of the innermost loop that contains the target and closes just before it. This is the scheme that WebAssembly back ends use for reducible graphs \cite{haas2017}, and it is related to the Relooper of Emscripten \cite{zakai2011}. Metal has no labelled \texttt{break}, so a branch that leaves several scopes sets a variable and breaks once, and a short test after each enclosing scope continues the unwinding. The listing below shows the output for a PTX loop with an early exit.
+
+\begin{lstlisting}
+do {                               // B1: scope that ends at the exit block
+  if (i >= n) break;               // forward branch to the exit
+  while (true) {                   // L2: natural loop found from its back edge
+    x = (x & 1) ? 3 * x + 1 : x >> 1;  c = c + 1;
+    if (x != 1) continue;          // back edge
+    break; }
+  steps[i] = c;
+} while (false);
+return;
+\end{lstlisting}
+
+The pass requires a reducible graph \cite{hecht1972}, which every kernel compiled so far has had. The dispatch loop remains as the fallback for an irreducible graph. With structured code a \texttt{\_\_syncthreads} call becomes a Metal thread-group barrier at the same place as in the source.
+
+\subsection{Atomics on an asynchronous memory system}
+
+Metal provides atomic operations on 32-bit integers only. Telluda maps 32-bit integer atomics directly, and it implements a float atomic add as a compare-and-swap loop on the bit pattern. For 64-bit integers and doubles it takes a spin lock from a table of 4,096 lock words indexed by a hash of the address. The acquire, the update and the release all sit inside the body of one loop, so that a thread which fails to take the lock never waits in a separate loop while the owner is masked, which would deadlock the lanes of a GPU that execute in step.
+
+The first version of this lock lost about 1\,\% of 100,000 concurrent updates on the AMD GPU. The cause was that the GPU issues memory writes asynchronously, so the write that released the lock could reach memory before the write of the data, and plain reads could also return stale values. The final design performs every step as an atomic exchange and feeds the value returned by each step into the next one. These returned values are zero at run time, but the compiler cannot know this, so the hardware must complete each step before it starts the next. With this change the test gave the exact sum in every run.
+
+\subsection{Job router for the GPU and idle host cores}
+\label{sec:router}
+
+A program written for CUDA sends every kernel to the GPU, although the host processor of a laptop often has idle cores and executes some kernels faster than the GPU does, in particular those in double precision. Telluda therefore contains a router that decides, for each call of \texttt{cuLaunchKernel}, whether the launch runs on the GPU or on host cores. The decision is made inside the library, so the host program needs no change, and an environment variable selects the GPU only, the CPU where possible, or the automatic mode.
+
+The CPU path reuses the translator. The Metal source that the translator emits is close to C++, so a prelude of 77 lines that defines the Metal address-space keywords, types, atomics and built-in functions lets the host compiler build the same kernel text as a shared library, which is cached on disk. A generated wrapper loops over the threads of each block, and worker threads take ranges of blocks from a shared counter. Double precision uses the hardware arithmetic of the processor on this path, and the software routines remain for the conversions. A kernel that calls \texttt{\_\_syncthreads} needs the threads of a block to run together, which this simple loop does not provide, so such kernels always run on the GPU.
+
+Both devices must see the same device memory, and the obvious solution, one Metal buffer in shared storage, proved expensive on a discrete GPU. With the heap in shared storage the Radeon ran \texttt{saxpy} in 5.8~ms instead of 0.58~ms and Granum took 4.8~ms per step instead of 1.9~ms, because the card then works on host memory across the bus. The default is therefore two copies of the address space at the same offsets, a private buffer in GPU memory and a shared buffer that serves as the host mirror. Because a device pointer is an offset, the same pointer value is valid in both copies. Each allocation records whether the GPU copy, the mirror or both are current. Before a launch the runtime finds the allocations that the kernel may touch, which are those containing any pointer-sized word of its arguments together with the module globals, copies the stale ones to the chosen device, and afterwards marks them current on that device only. A static pass over the PTX detects a kernel that builds an address only from values loaded from memory, that is, one that fetches pointers from memory, and such a kernel is treated as touching every allocation. Host reads and writes go to the mirror directly when it is current, which also removes the staging buffers of the earlier runtime. The single shared buffer remains available as an option, and only in that mode can one launch be divided between the GPU and the CPU, by giving the GPU the first slab of the grid and the host threads the rest.
+
+The number of host cores that a launch may use is measured, not configured. A monitor reads the cumulative processor tick counters of the operating system at most every 200~ms and computes
+\begin{equation}
+n = \left\lfloor N\,f_{\mathrm{idle}} + u_{\mathrm{own}} - r \right\rfloor ,
+\end{equation}
+where $N$ is the number of logical cores, $f_{\mathrm{idle}}$ the idle fraction between two samples, $u_{\mathrm{own}}$ the cores that the process itself used in that interval and $r$ a reserve of one core. Adding $u_{\mathrm{own}}$ back prevents the router's own threads from making the machine look busy to itself. No interface reports the free capacity of the GPU, so the router infers it from the speed it observes.
+
+For each kernel the router keeps a measured speed on the GPU, $s_g$, and per host core, $s_c$, in threads per second. The first three timed launches on a device set the speed to the best sample, because the earliest samples include warm-up, and later samples enter an exponential average with weight 0.3. A launch of $W$ threads is then sent to the device with the smaller predicted time,
+\begin{equation}
+T_g = \frac{B_g}{c\,H} + \frac{W}{s_g}, \qquad T_c = \frac{B_c}{c\,H} + \frac{W}{n\,s_c},
+\end{equation}
+where $B_g$ and $B_c$ are the bytes that would first have to move to that device, $c$ is an assumed copy rate of 4~GB/s and $H=16$ spreads the cost of a move over the launches expected to follow. Without the factor $H$ the first version of the router pinned each kernel to whichever device had run it last. The CPU is chosen only when $T_c < 0.9\,T_g$, every 64th timed launch of a kernel goes to the other device so that a change in free capacity is noticed, and a launch below 65,536 threads is not timed and stays where its data already is.
+
+\subsection{A sparse direct solver behind the cuDSS interface}
+\label{sec:dss}
+
+Translation reaches only programs that ship their kernels. Many engineering codes instead hand the GPU work to a closed library, and the finite element code Tellus3D is one of them, because its GPU path passes the stiffness matrix to cuDSS \cite{cudss}, NVIDIA's sparse direct solver. There is no PTX to translate in that case, so Telluda implements the same interface with a solver of its own. The library exports the functions that the host program resolves, namely the analysis, factorisation and solve phases of \texttt{cudssExecute} for a symmetric positive definite matrix in CSR form, together with \texttt{cudaMalloc} and \texttt{cudaMemcpy} on the linear device memory, and the host program is not changed.
+
+The analysis runs on the host. The unknowns are ordered by nested dissection with METIS \cite{karypis1998}, which is loaded at run time, and by approximate minimum degree \cite{amestoy1996} when it is absent. Before the ordering the graph is compressed, so that unknowns with the same closed neighbourhood, which are the degrees of freedom of one mesh node, become a single vertex. The elimination tree \cite{liu1990} is then built and relabelled in postorder, the column counts of the factor come from the near-linear algorithm of Gilbert, Ng and Peyton \cite{gilbert1994}, and consecutive columns with nested structure are merged into supernodes \cite{davis2006}. Each supernode stores a dense panel of its rows and columns, and the supernodes are grouped into levels of the supernodal tree so that every supernode lies above all its descendants.
+
+The factorisation runs on the GPU in single precision, level by level from the leaves. Within a level every supernode panel is factorised in blocked steps of 32 columns by three kernels, a Cholesky of the diagonal block, a triangular solve with one thread per row, and a trailing update. The finished panels then subtract their outer products from the panels of their ancestors. Several supernodes of one level can update the same ancestor entry, so this subtraction is an atomic compare-and-swap on the bit pattern, which keeps the schedule to one pass per level and makes the summation order, and so the last bits of the factor, vary between runs. The first version computed each updated entry as one dot product over the width of the supernode, and for wide supernodes the GPU was then limited by memory traffic. For supernodes of 64 columns or more, a group of $16\times16$ threads therefore computes a $16\times16$ tile of entries and loads the rows it needs into thread-group memory once per block of 16 columns, so that each loaded value serves 16 products. A dispatch is cut into slices of bounded work, because a single long dispatch would trip the watchdog of the GPU.
+
+Metal has no double precision, and software doubles are far too slow for a factorisation, so a request in FP64 is served by the single-precision factor with iterative refinement in double precision \cite{carson2018}. The matrix is scaled symmetrically by its diagonal before the factorisation, the triangular solves run on the host with the factor copied back from the GPU, and the residual is computed in double precision. The solve reports failure when the refined residual stays above $10^{-9}$, which lets the host program fall back to its own solver for a matrix that is too badly conditioned for a single-precision factor. Matrices declared symmetric indefinite are refused in the same way.
+
+\subsection{A connector for PyTorch}
+\label{sec:connector}
+
+PyTorch offers a compiler backend an unmodified model in the form of a graph of primitive tensor operations, and for training it offers the graph of the gradient as well. The connector, a Python package of about 1,100 lines with 330 lines of gradient kernels, named \texttt{telluda\_torch}, takes this graph and turns it into a list of steps once, and each later call of the model runs the list. The user adds one line, \texttt{model = telluda\_torch.compile(model)}, and the model object, the loss and the data pipeline are left as they are.
+
+The compilation walks the graph in order and decides for each operation where it runs. Operations with a kernel run on the GPU, which at present are the convolution, the sigmoid, SiLU and ReLU activations, element-wise arithmetic with tensors of equal or broadcast shapes and with scalars, concatenation, splitting, max pooling, nearest upsampling, softmax, permutation of axes and reshaping. Every other operation is executed by PyTorch itself on the CPU with the tensors copied to the host first, so a model is never rejected because an operation is missing, and adding a kernel later only moves an operation from one side to the other. The planning keeps for every value whether it currently exists in device memory, in host memory or in both, and it inserts an upload or a download only where a value crosses the boundary. A split along the channel axis of a single image is a view into existing device memory, a reshape shares the memory of its input, and consecutive kernel launches are sent without returning to the host. Three further measures removed transfers that the first version made. An input of a concatenation is produced directly at its offset in the concatenated buffer, so the concatenation copies nothing for it. A value that depends only on constants of the graph, such as the anchor positions of a detection head, is computed and uploaded once at compilation. When a model returns a tuple that mixes tensors and containers, as YOLOv8n returns its detections together with a list of three feature maps, each element is copied to the host only when the caller reads it, and a result that is still held when the next call starts is fetched before its buffers are reused.
+
+Three points needed care. Fusion is done on the graph: a convolution whose only reader is a batch normalisation in inference form, optionally followed by an activation, becomes one row-tiled kernel with the layer's sizes as constants, and the normalisation is folded into the weights on the host. Because the tracing leaves unused outputs in the graph, the test for a single reader has to count only readers whose own value is used. The weights are inputs of the graph and not constants, so that an optimiser can change them, and each convolution therefore keeps the address and version counter of its weight tensors and folds and uploads them again only when one has changed. The capture of the graph could not use PyTorch's own compile entry point. In PyTorch~2.2.2 that tracer returned wrong values for two blocks of the Ultralytics package, SPPF and C2f, with every backend including PyTorch's own, because it evaluates a generator passed to \texttt{list.extend} before the list grows, so three chained pooling layers were traced as three poolings of the same input. The connector therefore captures the graph by running the model once per input shape with recording tensors, after one plain run that lets modules fill shape-dependent caches, and the price is that Python branches that depend on data are frozen at their first outcome, as with other tracing methods. For training the graph of the forward pass and of the gradient comes from PyTorch's ahead-of-time differentiation, and both are executed by the same planner.
+
+Training needed four further measures, because the two graphs are compiled separately and PyTorch passes everything between them through host tensors. First, the values that the forward graph saves for the gradient graph, which are nearly all activations, stay in device memory: the gradient graph is paired with the forward graph compiled before it, reads a saved value from the buffer in which the forward graph left it, and the forward graph hands PyTorch an uninitialised stand-in tensor of the right shape instead of a copy. The stand-in is never read, since only the gradient graph receives it. Second, outputs that must reach the host, which are the running statistics of batch normalisation and the gradients of all parameters, are gathered into one buffer on the device and copied in one transfer, and each output is a view of that copy. Third, the parameters of a training graph live in one device buffer shared by both graphs, each step copies the tensors whose version counter has changed into a host staging buffer and uploads the changed range once, and the convolution reads its weights in PyTorch's own layout so that no repacking is done on the host. Fourth, the operations of training received kernels. Batch normalisation in training mode computes the mean and variance of each channel in two passes over interleaved slices, so that neighbouring threads read neighbouring values, and its gradient follows the same scheme. The gradient of the convolution uses the row-tiled and column kernels of the kernel study. The gradient of SiLU arrives from PyTorch as seven element-wise operations, which a pattern match on the graph replaces by one kernel, and nearest upsampling, which PyTorch decomposes into an indexing operation with constant indices, is recognised from those constants together with its gradient. Max pooling does not store indices, and its gradient kernel finds the first maximum of each window again. One restriction follows from the first measure: a gradient must be computed before the same model runs forward again, because the saved values are overwritten by the next forward pass.
+
+\section{Verification}
+
+All measurements were made on a 16-inch MacBook Pro with an Intel Core i9-9880H, 32~GB of memory, a Radeon Pro 5500M with 8~GB and an Intel UHD Graphics 630, under macOS~14.4.1. PTX was produced by clang~15.0.7 at optimisation level~2. Unless stated otherwise the GPU is the Radeon.
+
+\subsection{Software arithmetic}
+
+The double-precision routines were compiled as C++ and compared with the hardware arithmetic of the host processor on 20 million random operand sets. The generator mixes uniformly random bit patterns with special values, subnormal numbers, values near overflow and pairs with close exponents, so that cancellation, gradual underflow and rounding ties are exercised. Results were compared bit for bit, with any two NaN values counted as equal. Table~\ref{tab:soft} lists the operation groups, and none of them produced a mismatch.
+
+\begin{table}[H]
+\centering\small
+\caption{CPU check of the software double-precision routines against hardware arithmetic, 20,000,000 random operand sets per group.}
+\label{tab:soft}
+\begin{tabular}{lc}
+\toprule
+Operation group & Mismatches \\
+\midrule
+add, subtract, multiply, divide, square root & 0 \\
+fused multiply-add & 0 \\
+compare (less, less-or-equal, equal) & 0 \\
+double to 64-bit integer (four rounding modes), to unsigned & 0 \\
+64-bit signed and unsigned integer to double & 0 \\
+double to float, float to double & 0 \\
+round to integral value (four rounding modes) & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Kernels on the GPU}
+
+Seven kernels were written in CUDA~C, compiled to PTX by clang and launched through the driver interface with blocks of 256 threads, in most cases on 100,000 elements. Each result was compared with a CPU reference written in Rust. Table~\ref{tab:kern} shows that every kernel reproduced its reference exactly, including the kernels in double precision. A second set of nine kernels was written by hand in PTX before the compiler was available. It repeats six of the compiled kernels and adds the three marked in the table, and it also passed. Both sets passed again with the dispatch-loop fallback forced on. On the Intel GPU the first five kernels passed and the contended atomic test timed out, in an earlier build that has not been retested since.
+
+\begin{table}[H]
+\centering\small
+\caption{GPU kernels run on the Radeon Pro 5500M and compared with a CPU reference.}
+\label{tab:kern}
+\begin{tabular}{llc}
+\toprule
+Kernel & Features exercised & Result \\
+\midrule
+\texttt{saxpy} & float, fused multiply-add & 100,000 of 100,000 bit-identical \\
+\texttt{daxpy} & double, fused multiply-add & 100,000 of 100,000 bit-identical \\
+\texttt{dnorm} & double multiply, square root, divide, absolute value & 100,000 of 100,000 bit-identical \\
+\texttt{block\_sum} & shared memory, barriers, tree reduction & 391 of 391 blocks bit-identical \\
+\texttt{histogram} & 32-bit atomic add & all 37 bins equal \\
+\texttt{collatz} & data-dependent loop, 64-bit integers & 100,000 of 100,000 equal \\
+\texttt{reduce42} & 43~kB shared memory, stack array, barriers & 2,000 of 2,000 launches bit-identical \\
+\midrule
+\texttt{accum}$^{*}$ & 64-bit integer, double and float atomic add & exact sum 4,945,495 \\
+\texttt{mix}$^{*}$ & float, double and integer conversions & 100,000 of 100,000 bit-identical \\
+\texttt{localtest}$^{*}$ & stack array, generic addressing, module global & 100,000 of 100,000 equal \\
+\bottomrule
+\multicolumn{3}{l}{\footnotesize $^{*}$ hand-written PTX; the other kernels are clang output.}
+\end{tabular}
+\end{table}
+
+\subsection{A complete code: Granum}
+
+Granum is the author's discrete element code for granular soil \cite{cundall1979}. It has a CPU engine in double precision, an engine on the wgpu interface, and a CUDA engine whose 13 kernels are held as 906 lines of CUDA~C that the program compiles through NVRTC when it starts. The kernels use single precision, vector structures, unsigned and float atomic adds, and one shared-memory reduction. We ran the CUDA engine on Telluda with the kernel source unchanged. The only change to Granum was the removal of one platform check that refuses CUDA outside Linux and Windows. Clang produced 7,554 lines of PTX, the translator produced 12,611 lines of Metal source with 29 loops and 215 block scopes, and all 13 kernels were structured.
+
+The test is the set of four impact benchmarks of Chung and Ooi \cite{chung2011}, which Granum already uses to check its engines. Test~1 is the elastic normal impact of two glass spheres, test~2 the elastic impact of an aluminium sphere on a rigid plane, test~3 the same impact with damping at eleven coefficients of restitution, and test~4 the oblique impact of a sphere on a plane at 17 angles. Tests 1 and 2 have closed-form answers from Hertz theory \cite{hertz1882}. Table~\ref{tab:chung} gives the results, and two complete runs produced identical output files.
+
+\begin{table}[H]
+\centering\small
+\caption{Chung and Ooi benchmarks with Granum: CPU engine against the CUDA engine on Telluda.}
+\label{tab:chung}
+\begin{tabular}{llccc}
+\toprule
+Test & Quantity & Theory & CPU engine & CUDA on Telluda \\
+\midrule
+1 & peak force (kN) & 10.6969 & 10.6969 & 10.6968 \\
+1 & maximum overlap ($\mu$m) & 274.113 & 274.113 & 274.111 \\
+1 & contact duration ($\mu$s) & 40.336 & 40.356 & 40.356 \\
+2 & peak force (kN) & 11.3699 & 11.3699 & 11.3598 \\
+2 & maximum overlap ($\mu$m) & 49.717 & 49.717 & 49.686 \\
+2 & contact duration ($\mu$s) & 731.59 & 731.59 & 731.59 \\
+2 & rebound speed ratio & 1.00000 & 1.00000 & 0.99998 \\
+\midrule
+\multicolumn{2}{l}{Largest relative difference, CPU against CUDA} & \multicolumn{3}{l}{test 1: $1.1\times10^{-5}$ (4 quantities)} \\
+ & & \multicolumn{3}{l}{test 2: $8.8\times10^{-4}$ (4 quantities)} \\
+ & & \multicolumn{3}{l}{test 3: $2.5\times10^{-5}$ (11 restitution values)} \\
+ & & \multicolumn{3}{l}{test 4: $2.4\times10^{-3}$ (17 angles; rebound angle, spin, tangential restitution)} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The two engines agree within $2.4\times10^{-3}$ in every quantity, and the largest difference is in the spin after oblique impact. Figure~\ref{fig:t2} shows the wall force in test~2 over the whole contact, where the difference between the engines stays below 14~N against a peak of 11,370~N. We attribute the residual to the single-precision arithmetic of the CUDA engine, because in this test the sphere moves about one unit in the last place of its 32-bit position per time step. This explanation has not been confirmed against a run on an NVIDIA GPU. The benchmarks exercise the sphere and wall contact paths only, so the kernels for clay, bonds, tools and pore pressure were compiled and loaded but not executed.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.52\textwidth]{fig2_test2.pdf}
+\caption{Chung and Ooi test 2, an aluminium sphere of radius 0.1~m striking a rigid plane at 0.2~m/s. Top: wall force from Granum's CPU engine and from its CUDA engine run on the Radeon through Telluda (every eighth sample shown). Bottom: difference between the two. In this and the following charts the depth of bars and lines is decoration in the style of Figure~\ref{fig:arch}: values are read from the front faces, and the legend symbols are those of the diagrams (a chip for a processor, a card for a GPU, a stack of layers for Telluda).}
+\label{fig:t2}
+\end{figure}
+
+\section{Main results: three programs through the connector}
+
+This section reports each connected program in turn. The measurements that explain these results, and those of the alternatives that were tried and set aside, are collected in Section~\ref{sec:ablation}.
+
+\subsection{Discrete elements: Granum through the driver interface}
+
+Table~\ref{tab:cost} gives the fixed costs of the runtime and the cost of software double precision. A launch followed by a wait takes 0.18~ms, and a small write, six launches and a small read together take 0.48~ms, because launches and copies are appended to one Metal command buffer that is committed only when the host needs a result. For 4 million elements the double-precision \texttt{daxpy} takes 2.2 times as long as the single-precision \texttt{saxpy}, and the \texttt{dnorm} kernel, which adds a software square root and a division, takes 4.8~ms or 1.2~ns per element. These kernels are short and include the fixed launch cost, so the ratios should not be read as the general cost of software doubles, which we expect to be much higher in arithmetic-bound kernels.
+
+\begin{table}[H]
+\centering\small
+\caption{Runtime costs on the Radeon Pro 5500M. Fixed costs are means of 300 repetitions and kernel times are medians of 10 launches on 4,000,000 elements.}
+\label{tab:cost}
+\begin{tabular}{lc}
+\toprule
+Operation & Time (ms) \\
+\midrule
+one launch and wait (512 threads) & 0.18 \\
+write of 64 bytes and wait & 0.25 \\
+read of 64 bytes & 0.26 \\
+write, six launches and read & 0.48 \\
+sixty launches and wait & 0.51 \\
+\midrule
+\texttt{saxpy}, single precision, native & 0.63 \\
+\texttt{daxpy}, double precision, software & 1.37 \\
+\texttt{dnorm}, double precision, software & 4.76 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The structuring pass decided whether Granum was usable. With the dispatch loop, the contact-force kernel \texttt{k\_force} took 15.0~ms per launch for two spheres, although it executed only 628 passes of the dispatch loop in total across its threads, whereas the other kernels took about 0.2~ms. Each pass therefore cost about as much as the whole kernel body of 6,900 lines. With structured control flow the same launch took 0.5 to 0.65~ms, a reduction by a factor of 23 to 30.
+
+Figure~\ref{fig:speed} compares the three Granum engines on a loose specimen under gravity, using Granum's own benchmark program, which times 2,000 steps after 200 warm-up steps. At 23,599 particles the CUDA engine on Telluda took 1.85~ms per step, against 10.46~ms for the CPU engine on 16 threads and 1.03~ms for the wgpu engine. The translated CUDA engine was therefore 5.7 times faster than the CPU engine and 1.8 times slower than the engine written directly for a Metal-capable interface. Each configuration was timed once, so these figures carry no estimate of scatter.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.52\textwidth]{fig3_speed.pdf}
+\caption{Throughput of the three Granum engines on the same machine, one timing run each. The wgpu and CUDA engines both run on the Radeon Pro 5500M.}
+\label{fig:speed}
+\end{figure}
+
+\subsection{Finite elements: Tellus3D through the cuDSS interface}
+
+The solver was first run alone on grid Laplacians of $G^3$ unknowns with a small diagonal shift. Table~\ref{tab:dss} shows that at every size one application of the single-precision factor left a relative residual near $10^{-6}$ and two refinement steps reduced it to $10^{-15}$. The factorisation rate rose with the size of the fronts, from 6~GFLOP/s at 8,000 unknowns to 49~GFLOP/s at 125,000, and fell back to 40~GFLOP/s at 216,000 in the one run made. The tiled update was decisive for this. At 125,000 unknowns, with the minimum-degree ordering, the factorisation took between 16.6 and 57.6~s with the simple update and 2.35~s with the tiled one.
+
+\begin{table}[H]
+\centering\small
+\caption{Sparse Cholesky on the Radeon Pro 5500M for grid Laplacians, nested-dissection ordering, second factorisation of each matrix, one run each.}
+\label{tab:dss}
+\begin{tabular}{rrrrrrr}
+\toprule
+Unknowns & Factor entries & Operations & Factorisation (s) & GFLOP/s & One solve (s) & Residual, 1 solve \\
+\midrule
+8,000 & $7.2\times10^{5}$ & $2.0\times10^{8}$ & 0.034 & 5.9 & 0.007 & $9.2\times10^{-7}$ \\
+27,000 & $4.1\times10^{6}$ & $2.6\times10^{9}$ & 0.139 & 18.6 & 0.036 & $1.1\times10^{-6}$ \\
+64,000 & $1.5\times10^{7}$ & $1.7\times10^{10}$ & 0.493 & 33.6 & 0.113 & $8.5\times10^{-7}$ \\
+125,000 & $3.7\times10^{7}$ & $6.4\times10^{10}$ & 1.289 & 49.4 & 0.430 & $6.1\times10^{-7}$ \\
+216,000 & $8.9\times10^{7}$ & $2.3\times10^{11}$ & 5.851 & 39.6 & 0.741 & $6.6\times10^{-7}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Tellus3D was then tested with its own benchmark program, built from its unmodified source, which loads the CUDA runtime and cuDSS from paths given in two environment variables and was pointed at Telluda. The matrix is a stiffness matrix of 333,234 unknowns and 13.9 million stored entries that the code had written during an earlier study, for which a run of cuDSS on an NVIDIA RTX~5090 is on record. Table~\ref{tab:t3d} compares the three solvers. The Radeon factorised in 14.4~s at 121~GFLOP/s, 3.3 times faster than the 47.6~s of the code's multifrontal Cholesky on 16 threads of the same machine, and the solution refined by the benchmark reached a relative residual of $1.1\times10^{-15}$, the value recorded on the NVIDIA card. In the FP64 mode, where Telluda refines internally, two steps gave $1.2\times10^{-15}$. Figure~\ref{fig:dss} adds two grid matrices run through the same program, on which the GPU factorisation was 5.1 and 1.6 times faster than the CPU one.
+
+\begin{table}[H]
+\centering\small
+\caption{Tellus3D stiffness matrix, 333,234 unknowns, through Tellus3D's benchmark program. The first two rows are one run each on the test machine while other applications were in use; the third is an earlier record on other hardware.}
+\label{tab:t3d}
+\begin{tabular}{lrrrrl}
+\toprule
+Solver & Factor entries & Analysis (s) & Factorisation (s) & One solve (s) & Residual \\
+\midrule
+Tellus3D Cholesky, 16 CPU threads, FP64 & $4.5\times10^{8}$ & 1.6 & 47.6 & 0.51 & $2.5\times10^{-15}$ \\
+Telluda, Radeon Pro 5500M, FP32 factor & $4.4\times10^{8}$ & 3.5 & 14.4 & 1.4 & $1.1\times10^{-15}$ refined \\
+cuDSS, NVIDIA RTX 5090, FP32 factor & $5.0\times10^{8}$ & 1.2 & 0.20 & 0.007 & $1.1\times10^{-15}$ refined \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig5_dss.pdf}
+\caption{Sparse Cholesky through Telluda. Left: factorisation rate on the Radeon against problem size. Right: factorisation time of Tellus3D's CPU solver and of Telluda for three matrices run through Tellus3D's benchmark program (logarithmic axis, one run each).}
+\label{fig:dss}
+\end{figure}
+
+The gain is confined to the factorisation. The analysis took 3.5~s against 1.6~s and one solve 1.4~s against 0.51~s, because the solves run on the host from a single-precision factor and the refinement needs several of them. From the start of the analysis to a solution of double-precision accuracy the Radeon needed 24 to 26~s and the CPU solver about 50~s, a factor of two. The ordering decided whether the matrix could be factorised on this GPU at all. With minimum degree the factor had $8.4\times10^{8}$ entries and needed 4.0~GB of panel storage, above the 3.5~GB that one Metal buffer holds, whereas nested dissection gave $4.4\times10^{8}$ entries and 2.0~GB. Compressing the graph from 333,234 to 111,071 vertices cut the ordering time from 7.7 to 2.5~s. Against the NVIDIA card the Radeon is about 70 times slower in the factorisation, so the purpose remains local work on the Mac, not production runs.
+
+\subsection{Neural network: YOLOv8n through the PyTorch backend}
+
+The connector was tested on the YOLOv8n model object that the Ultralytics package builds from its weight file, without fusing it and without editing the package. With one added line the model ran on the Radeon, and its output differed from the same model in PyTorch on the CPU by at most $1.6\times10^{-3}$ where the largest value is about 640. Of the graph that PyTorch delivered, 129 operations ran on the GPU, 171 further operations were fused into them, namely the 57 batch normalisations and 57 activations and the selection steps that follow them, and none ran on the CPU. The graph capture and the kernel build took 2 to 13~s at the first call, and the PTX of the kernels is cached afterwards.
+
+The first version of the connector took 26.7~ms per image on a quiet machine, level with ONNX Runtime at 31.0~ms and twice as slow as the stand-alone program of the kernel study, although both used the same convolution kernel. A profile by step located the loss in transfers and not in kernels. The model returns three feature maps besides the detections, and copying them to the host cost 3.6~ms, a download in the middle of the detection head and the head operations left on the CPU cost about 4.5~ms, and every concatenation was a copy launch. In-place concatenation, lazy outputs, constants evaluated once and kernels for the head operations, as described in Section~\ref{sec:connector}, removed these. Table~\ref{tab:connector} gives the result with the engines taking turns in one process and every engine delivering the detections to the host. The connector took 13.5 and 15.2~ms in two runs of 60 images, and the stand-alone program 13.3~ms in a run between them, so the two are now level. ONNX Runtime took 49.2 and 61.9~ms, PyTorch with its Metal backend on the same Radeon 63.3 and 75.7~ms, and PyTorch on the CPU 158 and 201~ms.
+
+These two runs were made while desktop applications held the load average near 9, which slows the CPU engines more than the GPU, so their ratios, 3.7 to 4.1 against ONNX Runtime, overstate the gain. A third run was taken when the load average had fallen to between 4.4 and 6.5, the quietest state reached that day, and it is the one to quote. The connector took 12.0~ms, ONNX Runtime 31.9~ms, the Metal backend 44.9~ms and PyTorch on the CPU 109~ms, so the unmodified model ran 2.7 times faster than through ONNX Runtime, 3.7 times faster than through the vendor backend of this PyTorch release on the same GPU, and 9.1 times faster than on the CPU. The values of the other three engines agree with those of the earlier quiet session, 31.0, 39.1 and 93.1~ms. A fourth run after the training work of this section, at a load average of 3.3 to 5.1, confirmed it with 12.3~ms for the connector, 31.7~ms for ONNX Runtime, 42.8~ms for the Metal backend and 101~ms for PyTorch on the CPU, that is, ratios of 2.6, 3.5 and 8.2. A caller that reads the three feature maps as well pays for their copies, about 3.5~ms more.
+
+\begin{table}[H]
+\centering\small
+\caption{Unmodified Ultralytics YOLOv8n at $640\times640$ on the test machine, medians of 60 images with the engines taking turns in one process and the detections delivered to the host. Runs 1 and 2 were made under a load average near 9 and the third run at 4.4 to 6.5.}
+\label{tab:connector}
+\begin{tabular}{llrrr}
+\toprule
+Engine & Change to the program & Run 1 (ms) & Run 2 (ms) & Quietest run (ms) \\
+\midrule
+Telluda connector, Radeon & one line & 13.5 & 15.2 & 12.0 \\
+ONNX Runtime, CPU & export to a file & 49.2 & 61.9 & 31.9 \\
+PyTorch 2.2.2, Metal backend, Radeon & device name & 63.3 & 75.7 & 44.9 \\
+PyTorch 2.2.2, CPU, 8 threads & none & 157.5 & 201.3 & 109.1 \\
+\midrule
+Stand-alone program (Section~\ref{sec:yolo}) & program rewritten & \multicolumn{2}{c}{13.3 (between the runs)} & 12.6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Training was tested on the same model in training mode, as the trainer of the package builds it, with its batch normalisation in training mode, the package's own loss and a PyTorch optimiser, on a batch of four images at $320\times320$. Nothing but the one line was added. The loss of the first step was 26.17862 through the connector and in PyTorch, the 183 gradient tensors agreed within a relative difference of $1.8\times10^{-5}$ with a median of $5.5\times10^{-6}$, the running statistics of the batch normalisation agreed to $10^{-6}$, and over ten further steps of gradient descent the two loss sequences fell together from 26.18 to 8.53, differing first in the sixth digit and by $1.3\times10^{-3}$ at the end.
+
+The first version of the training path was correct and slow. A step took 973~ms against 483~ms in PyTorch on the CPU, because 428 of the 586 operations of the forward graph and 737 of the 1,022 of the gradient graph ran on the CPU, among them the batch normalisations and the gradients of the convolution, so that every layer crossed between the devices several times. Table~\ref{tab:conntrain} follows the measures of Section~\ref{sec:connector}. Keeping the saved values in device memory halved the step before any kernel was added, and the kernels for batch normalisation, for the gradients and for pooling brought the connector level with the CPU. The packed transfer of the gradients, the single kernel for the gradient of SiLU, the upsampling kernels and the shared parameter buffer then took it to 191~ms in the quietest run, in which PyTorch took 383~ms. In five later runs under load averages of 6 to 10 a step took 198 to 278~ms against 476 to 658~ms, so the ratio stayed between 2.3 and 2.4 while both engines slowed. Table~\ref{tab:connphase} splits two of these runs by phase. The forward pass is 2.6 times and the backward pass 3.0 times faster than in PyTorch, whereas the loss of the package runs on the CPU in both cases and, at 36 to 42~ms, is now a fifth of the connector's step. Because load slows the CPU engine more than the GPU, and PyTorch took 281 to 383~ms per step in the quieter runs of Table~\ref{tab:conntrain}, we expect a ratio nearer 1.5 to 2 on an idle machine and did not measure one. In the final version all tensor operations of both graphs run on the GPU, and the CPU keeps 57 integer counters of the batch normalisations and six slices of small host tensors. Per step the launches take about 155~ms with a synchronisation after each group, the transfers of outputs about 20~ms and the upload of the changed parameters 9~ms, and the loss of the package, which runs on the CPU, about 25 to 50~ms. The forward and backward passes are slower than those of the kernel study, 60 to 76 and 91 to 139~ms against about 20 and 45~ms, because the unmodified model in training mode has separate batch normalisation and activation layers, which the fused network of the study did not have, and each of them is a pass over all activations. A complete training command of the Ultralytics package has not been run through the connector, only the model object, the loss and the optimiser called from a script.
+
+\begin{table}[H]
+\centering\small
+\caption{One training step of the unmodified YOLOv8n through the connector as the measures were added, batch of four images at $320\times320$, medians of 4 to 10 steps. Each row was measured with PyTorch on the CPU in the same run, at load averages between 4 and 13.}
+\label{tab:conntrain}
+\begin{tabular}{lrrr}
+\toprule
+State of the connector & Connector (ms) & PyTorch CPU (ms) & Ratio \\
+\midrule
+Gradients and batch normalisation on the CPU & 973 & 483 & 0.50 \\
+Saved values kept in device memory & 484 & 281 & 0.58 \\
+Kernels for batch normalisation, gradients, pooling & 276 & 301 & 1.1 \\
+Packed outputs, one kernel for the SiLU gradient & 242 & 359 & 1.5 \\
+Upsampling kernels & 191 & 383 & 2.0 \\
+Shared parameter buffer (five later runs) & 198--278 & 476--658 & 2.3--2.4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\caption{Phases of one training step of the unmodified YOLOv8n, batch of four images at $320\times320$, medians of ten steps in two runs at load averages of 8.6 to 9.6. The loss is computed by the package on the CPU in both columns.}
+\label{tab:connphase}
+\begin{tabular}{lrrrr}
+\toprule
+ & \multicolumn{2}{c}{Run 1} & \multicolumn{2}{c}{Run 2} \\
+Phase (ms) & Connector & PyTorch CPU & Connector & PyTorch CPU \\
+\midrule
+Forward pass & 57 & 146 & 64 & 166 \\
+Loss & 36 & 30 & 42 & 34 \\
+Backward pass & 99 & 293 & 111 & 336 \\
+Optimiser update & 7 & 7 & 8 & 8 \\
+\midrule
+Step & 198 & 476 & 225 & 544 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Ablation studies}
+\label{sec:ablation}
+
+Three studies stand behind the main results. The first asks whether sending launches to idle host cores as well as to the GPU helps. The second and third were made on a stand-alone network program, written for this purpose as a plain CUDA program, and they isolate what limits convolution kernels and gradient kernels on this GPU. Their kernels are the ones that the PyTorch backend launches. The successive measures inside the backend itself, from the first version to the last, are reported with the main result in Tables~\ref{tab:connector} and~\ref{tab:conntrain}.
+
+\subsection{Routing between the GPU and host cores}
+
+The test suite of Section~3.2, six compiled and nine hand-written kernels, was run again with every launch forced to the CPU path and again in the automatic mode. Each kernel gave the same result as on the GPU, and the kernel with barriers fell back to the GPU with its data moved between the copies. Granum's test~2 gave the same peak wall force to every printed digit on the three routes.
+
+Table~\ref{tab:router} and Figure~\ref{fig:router} show a workload of 200 launches on 4 million elements for each of three kernels, measured back to back in one session while other applications were using the machine. The result buffers had the same checksum on every route, including a run in which launches were divided between the devices. The GPU was faster for the two kernels that are bound by memory traffic, by a factor of 4.7 for \texttt{saxpy} and 2.7 for \texttt{daxpy}, and the router kept 97 to 98\,\% of their work there. The \texttt{dnorm} kernel was faster on the CPU, 5.41~ms against 7.72~ms, because the CPU computes the square root and the division in hardware whereas the GPU computes them in software, and the router moved 82\,\% of its work to the CPU. The automatic mode did not reach the better device's time in any of the three cases. It was slower than the GPU route by 0.3~ms and 0.5~ms per launch for the first two kernels, because it waits for each timed launch and spends some launches exploring the other device, and for \texttt{dnorm} it reached 6.16~ms, between the two fixed routes.
+
+\begin{table}[H]
+\centering\small
+\caption{Router workload on the Radeon Pro 5500M and the host cores, 200 launches of 4,000,000 elements per kernel, one session. Times are means per launch.}
+\label{tab:router}
+\begin{tabular}{lcccc}
+\toprule
+ & \multicolumn{3}{c}{Time per launch (ms)} & Share of work on \\
+Kernel & GPU route & CPU route & router & the CPU, router \\
+\midrule
+\texttt{saxpy} & 0.47 & 2.22 & 0.77 & 1.5\,\% \\
+\texttt{daxpy} & 1.44 & 3.90 & 1.96 & 2.9\,\% \\
+\texttt{dnorm} & 7.72 & 5.41 & 6.16 & 81.9\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.55\textwidth]{fig4_router.pdf}
+\caption{Time per launch of three kernels on the GPU route, on the CPU route and with the router choosing, from the session of Table~\ref{tab:router}.}
+\label{fig:router}
+\end{figure}
+
+The response to occupied cores was tested by starting 12 processes that each keep one core busy. On the CPU route the launch of \texttt{dnorm} had used 12 threads and 5.1~ms, and under the load the monitor reported one idle core, so the launch used one thread and took 32~ms on average. In the automatic mode under the same load the router placed 94\,\% of the \texttt{dnorm} work on the GPU. The router therefore used only the cores that were free, at the price of a slower launch when it had been forced to the CPU.
+
+For Granum the router changed nothing, which is the correct outcome. Its kernels are in single precision and ran about ten times faster on the GPU, 1.43 to 1.44~ms per step against 14.2~ms on the CPU route at 23,599 particles, and the automatic mode took 1.44 to 1.46~ms in three alternating runs. These step times are lower than the 1.85~ms of Section~5.1, which was measured in an earlier session with the earlier runtime, and we did not separate the effect of the removed staging buffers from that of the machine load. Dividing single launches between the devices did not pay on this machine. With the shared buffer the automatic mode gave the CPU 66 to 76\,\% of the work and took 2.67, 4.45 and 5.62~ms for the three kernels, against 0.44, 1.29 and 6.88~ms on the GPU route with private memory in that session, so only the double-precision kernel gained.
+
+\subsection{Kernels on a stand-alone network program: method}
+\label{sec:yolo}
+
+A connector for PyTorch needs kernels for the operations of a neural network, and their speed decides whether the connection is worth making. The kernels were therefore developed first in a stand-alone program, which is a CUDA program like any other and served as the test bed. The YOLOv8n detector \cite{yolov8} is exported to ONNX \cite{onnx}, and a Python program reads the graph, compiles kernels of CUDA~C through the NVRTC entry points, and launches one kernel per operation through the driver interface. The 234 operations of the exported network are of 14 kinds, of which 64 are convolutions. This program is not the connector, because it replaces PyTorch instead of serving it, and its role in this paper is that of a kernel study whose kernels the PyTorch backend of Section~\ref{sec:connector} launches.
+
+Three methods were taken from TensorRT \cite{tensorrt}. The first is fusion and memory planning. A convolution and the sigmoid and multiplication that follow it are one kernel, a split or slice is a view into existing memory, and the inputs of a concatenation are produced directly at their offsets in the concatenated buffer, which reduced the launches per image from 156 to 104. The second is tactic selection. Six implementations of the convolution exist, a direct one with one output value per thread, three that compute 4, 8 or 16 output channels per thread so that each input value is read once and used several times, a tiled one that shares weights and inputs through shared memory in a block of $16\times16$ threads, and a specialised one. On the first run every layer is timed with each implementation on the device, and the fastest is recorded in a plan that later runs load. The third is engine building, which produces the specialised implementation, one kernel per convolution layer with the layer's sizes as compile-time constants and four output channels per thread, so that the compiler unrolls the loops over the kernel window and folds the index arithmetic.
+
+These three methods left the Radeon level with a CPU library, so the convolution was examined again outside the translator with hand-written Metal kernels for single layers (\texttt{examples/convbench.rs}). Three observations decided the design. A hand-written copy of the specialised kernel was as fast as the translated one, so the translation costs nothing here and the limit lies in the algorithm. A kernel that only multiplies and adds on registers reached about $3\times10^{12}$ fused operations per second on this card, ten times the rate of the specialised kernel, so the kernel is bound by its memory reads and not by arithmetic. The packed layout that mobile inference engines use, with four channels of one pixel stored together and read as one vector \cite{lee2019,jiang2020}, was slower than the plain layout in most layers, because the threads of a wave then read addresses that lie far apart, whereas in the channel-major order of the plain layout a wave shares its weights and reads consecutive input values.
+
+The fourth method follows from these observations, and we call it row tiling. One thread computes four pixels of one output row for four or eight output channels and keeps these 16 or 32 sums in registers. For every input channel and kernel row it reads the needed segment of the input row once, six values for a $3\times3$ kernel with stride one, and reuses each value for every kernel column, pixel and output channel. One input value is therefore read for every 8 to 16 products, against one for every four in the specialised kernel, and the weights are repacked on the host so that the four output channels of a group are adjacent. Row ends are handled by masking the values that were read outside the row, which removes the bounds tests from the inner loops, and the buffers carry a guard band for these reads. The method combines known elements, namely register tiling \cite{goto2008}, the reuse of rows in GPU convolution \cite{lu2020} and threads ordered by output channel \cite{ji2019}, and its contribution here is the measured choice among them for a wave-based desktop GPU reached through translated PTX. The row-tiled kernels are generated per layer like the specialised ones and compete with them in the tactic selection. A fifth step removes host work. Once shapes, placements and tactics are settled, the launches of one inference are fixed, so the program records them once and replays the list for every following image.
+
+Training was studied in the same test program. The forward pass, the backward pass and the update of the weights by stochastic gradient descent with momentum are 17 kernels with a batch dimension, and a small tape in the Python program records, for every operation of the forward pass, the kernel launches that propagate the gradient back. Each operation has its gradient kernel: the convolution has one for its input and one for its weights, and the split, the concatenation, the pooling and the upsampling each have one that adds into the gradient of their input. The loss is not reimplemented. The three head outputs are copied to the host, the loss function of the Ultralytics package is evaluated on them with its target assignment, and the gradients with respect to these outputs are copied back, which costs little because the outputs are small. Batch normalisation is folded into the convolutions and kept fixed, so the program fine-tunes a pretrained network and does not train one from random weights.
+
+\subsection{Convolution kernels for inference}
+
+The program was checked against ONNX Runtime \cite{onnxruntime} on the CPU with one test image at $640\times640$ pixels. Both produced the same five detections, four persons and one bus, with box coordinates within 0.5 pixel, and the raw network outputs differed by at most $3.2\times10^{-3}$ where the largest value is 637. The detections were the same for every choice of convolution kernel and on the CPU path of the router, and the largest output difference stayed between $1.3\times10^{-3}$ and $3.8\times10^{-3}$.
+
+Figure~\ref{fig:yolo} shows the effect of the kernel choice. Summed over the 64 convolution layers, each timed alone as the best of five batches, the direct kernel took 76.2~ms, the kernel with four output channels per thread 29.2~ms, and the specialised kernels 21.2~ms, whereas the tiled kernel took 46.5~ms and the kernels with 8 and 16 channels per thread were slower than the one with four. The row-tiled kernel with four output channels took 11.8~ms and the one with eight 17.4~ms, and choosing the fastest kernel for each layer gave 11.2~ms against 21.0~ms without row tiling. The plan uses a row-tiled kernel in 59 of the 64 layers. In the hand-written test the heaviest layer, 80 channels in and out at $80\times80$, rose from $3.2\times10^{11}$ to $1.1\times10^{12}$ products per second, and the translated row-tiled kernel reached $8.8\times10^{11}$. The gain is not uniform. The layers at $20\times20$ and $40\times40$ stayed near 0.1~ms each whatever the kernel, even with the memory reads removed, so their limit is not the one that row tiling addresses and we did not find its cause. The shared-memory tiling that was decisive for the sparse solver lost here to reuse in registers, which we attribute to the short dot products of this network, at most 2,304 terms, against several thousand in the wide supernodes.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig6_yolo.pdf}
+\caption{YOLOv8n at $640\times640$ on the test machine. Left: time of the 64 convolution layers with each convolution kernel used for all layers, and with the fastest kernel per layer. Right: time per image of four inference engines, measured in one process in alternating rounds (medians of 60 images).}
+\label{fig:yolo}
+\end{figure}
+
+With the tuned plan and the replayed launch list the whole inference took 12.5 to 13.3~ms per image in four runs on a quiet machine, as the median of 50 images each, against 34.7 to 36.0~ms before row tiling, a factor of 2.7. Of this time the convolutions take about 10~ms, the other 40 launches about 2~ms, and the copies of the image and the result about 1.5~ms each when timed alone. ONNX Runtime on the CPU took 24.8 to 30.6~ms in the same four runs. In a separate comparison the four engines ran in one process in alternating rounds, and the medians of 60 images were 13.2~ms for Telluda, 39.0~ms for PyTorch~2.2.2 with its Metal backend on the same Radeon, 48.3~ms for ONNX Runtime and 116~ms for PyTorch on the CPU, the last two being slowed by sharing the processor with each other. The translated CUDA program is therefore about three times faster than the vendor-tuned GPU backend of an older PyTorch release and about twice as fast as a tuned CPU library, on a network that is small for a GPU. The target of 10~ms was not reached, and the small layers named above are what stands in the way. The timings are sensitive to other work on the machine: under a load average near 28 the same comparison gave 48.9~ms for Telluda, 167~ms for the Metal backend and 719~ms for PyTorch on the CPU. Building the kernels of all layers takes about half a minute on the first run and their PTX is cached afterwards. The router did not help. With the direct kernel the CPU path took 3.9~s per image and the automatic mode 245~ms, because the router learns one speed per kernel while one convolution kernel serves layers of very different cost, and the tuned plan was not run through the router.
+
+Table~\ref{tab:yolocmp} collects the comparison with PyTorch and ONNX Runtime. The ratio to PyTorch on the same Radeon is the most informative, because both programs use the same GPU and suffer the same disturbance, and it stayed between 3.0 and 3.4 on the quiet and on the loaded machine. The ratios to the CPU engines depend on how many cores are free, and they rose from 3.7 and 8.8 to 4.2 and 14.7 under load, so the smaller values are the ones to quote. For training only PyTorch on the CPU is available as a reference. The training rows were measured after the gradient kernels had been rebuilt as described in the next subsection, and with the best PyTorch value of the session the ratio is 2.4 to 3.3.
+
+\begin{table}[H]
+\centering\small
+\caption{YOLOv8n on the test machine against PyTorch~2.2.2 and ONNX Runtime~1.22. Inference: one image at $640\times640$, engines taking turns in one process, medians of 60 images, on a quiet machine and under a load average near 28 from an unrelated build. Training: one step with a batch of four images at $320\times320$, median of ten steps, three runs under a load average of 4 to 14; the bracketed PyTorch value is its best of the session.}
+\label{tab:yolocmp}
+\begin{tabular}{llrrrr}
+\toprule
+ & & \multicolumn{2}{c}{Quiet machine} & \multicolumn{2}{c}{Loaded machine} \\
+Engine & Device & Time (ms) & Ratio & Time (ms) & Ratio \\
+\midrule
+\multicolumn{6}{l}{\emph{Inference}} \\
+Telluda, row-tiled kernels & Radeon Pro 5500M & 13.2 & 1.0 & 48.9 & 1.0 \\
+PyTorch, Metal backend & Radeon Pro 5500M & 39.0 & 3.0 & 167 & 3.4 \\
+ONNX Runtime & CPU & 48.3 & 3.7 & 207 & 4.2 \\
+PyTorch & CPU, 8 threads & 116 & 8.8 & 719 & 14.7 \\
+Telluda, specialised kernels (earlier) & Radeon Pro 5500M & 35.7 & 2.7 & -- & -- \\
+\midrule
+\multicolumn{6}{l}{\emph{Training step}} \\
+Telluda, column and row-tiled kernels & Radeon Pro 5500M & 133--183 & 1.0 & -- & -- \\
+Telluda, earlier kernels & Radeon Pro 5500M & 350 & 1.9--2.6 & 1,250--1,460 & -- \\
+PyTorch & CPU, 8 threads & 554--750 (437) & 3.3--4.6 & 1,270--2,130 & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Running the library inside the Python interpreter exposed one defect. The default version of the Metal Shading Language follows the software development kit that the host program was built with, and under Python the kernels failed to compile because the 64-bit integer functions were missing. The runtime now requests the language version explicitly.
+
+\subsection{Gradient kernels for training}
+
+The training kernels were checked against PyTorch on one batch of four images at $320\times320$ pixels, with the same folded network held in PyTorch as the reference. The three head outputs differed by at most $7.6\times10^{-5}$ where the largest value is 40, the loss was 13.3807 in both, and all 126 gradient tensors, which hold 3.15 million values, agreed with automatic differentiation within a relative difference of $1.95\times10^{-5}$, with a median of $7.2\times10^{-6}$. Two defects were found by this check and not by running. A split operation kept a reference to a list that the enclosing block later extended, and the gradient of max pooling was given to every input equal to the maximum, whereas PyTorch gives it to the first one, which matters because stacked pooling layers produce many equal values.
+
+Figure~\ref{fig:train} shows 100 steps of stochastic gradient descent on the eight-image sample set of the package, with a learning rate of $5\times10^{-5}$, momentum 0.9 and the package's augmentation, run on the GPU and repeated in PyTorch on the same batches. The loss fell from 13.38 to 9.65 on the GPU and to 9.75 in PyTorch. The two runs agreed to $1.5\times10^{-7}$ after two steps and to $2\times10^{-6}$ after ten, and then drifted apart through rounding to at most 12\,\% in a single step, while the trained weights of the two runs differed by at most $8.6\times10^{-3}$ relative to the largest weight of a layer. A learning rate of $2\times10^{-3}$ diverged in both engines after three steps with the same losses.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.55\textwidth]{fig7_train.pdf}
+\caption{Fine-tuning of YOLOv8n for 100 steps on the same batches. Top: training loss with the network on the Radeon through Telluda and in PyTorch on the CPU. Bottom: relative difference of the two losses.}
+\label{fig:train}
+\end{figure}
+
+This run demonstrates the engine and not a useful training recipe. On the four validation images the mean average precision at an overlap of 0.5 fell from 0.618 for the pretrained weights to 0.356, and to 0.364 in the PyTorch run, so the loss of accuracy belongs to the recipe of four training images, fixed normalisation and plain gradient descent, and both engines show it equally. The backward pass decided the speed. With the first gradient kernels, direct loops with one thread per gradient value, a step on a quiet machine took 446~ms, of which the forward pass took 43~ms and the backward pass 364~ms, against 286~ms for a PyTorch step on the CPU. A profile showed that the weight gradient took half the step, because a layer with few weights and many pixels gave a few hundred threads a loop of a hundred thousand terms each. The kernel was therefore restructured so that the sum over the output rows is cut into slices, one thread computes one slice for four output channels, and a second kernel adds the slices, and the bias and input gradients were treated in the same way. The number of threads over which a layer is spread had a clear optimum at about 4,096 among values from 1 to 262,144, and a variant with a $4\times4$ block of channels per thread was slower. In three alternating runs on a loaded machine the backward pass fell from 694 to 856~ms to 320 to 406~ms, a factor of 2.1 to 2.3, and the step from 865 to 1,066~ms to 494 to 613~ms, against 727 to 872~ms for PyTorch on the CPU in the same runs. The gradients still agreed with automatic differentiation within $2.1\times10^{-5}$. We did not repeat the comparison on a quiet machine, where the CPU gains more than the GPU does, so the result is that the two are of the same order, with the GPU ahead under load.
+
+The backward pass was then examined again with the launch list of one step replayed by kernel family on a quiet machine, which removes the host from the timing. It took 118~ms on the GPU, of which the weight gradient took 94~ms and the input gradient 23~ms, and the weight gradient reached only $5\times10^{10}$ products per second, a tenth of the forward convolution. Three attempts located the cause. Spreading a layer over more threads made the kernel slower, 215~ms at 65,536 threads against 89~ms at 4,096, because the slice index ran fastest over the threads, so the threads of one wave worked on different rows and shared no reads. Letting the weight index run fastest instead gave 64~ms at 16,384 threads. A kernel that keeps a block of sums in registers, four output channels by one input channel and nine taps, cut the reads per product from 1.25 to 0.36 and gave no gain at all, 83~ms, because each thread of a wave still read a different channel plane. The limit is therefore the number of separate memory regions that one wave touches in a load, and not the number of loads. The final kernel keeps the block of sums and gives each thread one output column, with the column index running fastest, so that the 64 threads of a wave read 64 consecutive values of the same rows of both feature maps, and a second kernel adds the columns. The heaviest layer rose from $9.2\times10^{10}$ products per second with the first kernel to $2.2\times10^{11}$ and the weight gradient of the whole network fell to about 27~ms. The input gradient is a convolution with the transposed weights, so the row tiling of Section~\ref{sec:yolo} applies to it directly, with a second form for stride two in which the even pixels of a tile receive the middle kernel column and the odd pixels the two outer ones, and it fell from 23 to about 9~ms. The backward pass on the GPU fell from 118 to 44 to 47~ms, and all 126 gradients still agreed with automatic differentiation within $2.1\times10^{-5}$. The forward pass uses the row-tiled kernel as well, and both passes are replayed from recorded launch lists after the second step, which removes about 40~ms of host work per step. In three runs of ten steps a step then took 133 to 183~ms, with 18 to 25~ms for the forward pass, 62 to 90~ms for the backward pass and 52 to 71~ms for the loss on the host, against 350~ms with the earlier kernels in the same session and 554 to 750~ms for PyTorch on the CPU. The load average rose from 4 to 14 during these runs, so the PyTorch values are pessimistic, and its best value of the session on a quieter machine was 437~ms. The loss on the host is now the second largest part of a step. One apparent fault was traced during this work: the loss after twelve identical steps differed between some runs, and the cause was the data augmentation of the package, which is not reproducible between processes, whereas 40 repetitions of the forward and backward pass on one batch were identical bit for bit.
+
+\section{Metal compiler behaviour that shaped the design}
+\label{sec:metal}
+
+Four observations about the Metal tool chain on the AMD GPU determined the final design, and we record them because they are not documented and each one first appeared as wrong results in an otherwise correct translation. Table~\ref{tab:metal} summarises them. The first two concern the dispatch loop. Its high cost was described above, and it also produced wrong values in two patterns, a case entered both by fall-through and from the loop, and stores to a stack array that had no initialiser. Both patterns are valid C++, and hand-edited variants of the generated source confirmed each cause, since removing the fall-through or initialising the array gave correct results in 2,000 of 2,000 launches of a reduction kernel that had been wrong in every launch. The translator now avoids the dispatch loop for reducible graphs, never emits fall-through, and zero-initialises stack arrays.
+
+\begin{table}[H]
+\centering\small
+\caption{Behaviour observed on the Radeon Pro 5500M under macOS~14.4.1 and the response in Telluda.}
+\label{tab:metal}
+\begin{tabular}{p{0.46\textwidth}@{\hspace{1.5em}}p{0.44\textwidth}}
+\toprule
+Observation & Response \\
+\midrule
+A \texttt{switch} inside a loop costs about the whole kernel body per pass & Rebuild loops and block scopes from the branches \\
+Wrong values with \texttt{switch} fall-through into a loop target, and with stores to an uninitialised stack array & No fall-through; stack arrays zero-initialised; dispatch loop kept only as fallback \\
+Accesses to the same bytes through pointers of different types are reordered & All accesses through 32-bit words with bit-casts \\
+Device writes and atomics with unused results complete asynchronously; plain reads may be stale & Lock steps are atomic exchanges chained on returned values \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Limitations}
+
+The library implements the part of CUDA that the tested programs need, and several limits follow from that. Kernels must be fully inlined, because calls to user functions are not translated, and only single-precision mathematical functions are mapped to their Metal equivalents, so double-precision \texttt{sin}, \texttt{exp}, \texttt{log} and \texttt{pow} are missing. The runtime interface (\texttt{cudaMalloc} and related calls), the libraries such as cuBLAS and cuSOLVER, textures, and stream capture are absent. The heap is one buffer of at most 3.5~GB, and shared memory must have a size known at compile time. A thread that returns before a barrier which other threads still reach is handled only in the fallback path.
+
+The router has limits of its own. Kernels with barriers run only on the GPU, and a launch is divided between the devices only with the shared buffer and only for kernels without atomics, because an atomic operation on the GPU and one on the CPU do not exclude each other. The allocation tracking assumes that a kernel reaches memory through its arguments, and the pass that detects pointers fetched from memory is a heuristic that an address formed from a fetched pointer and an argument-derived index would escape. Mathematical functions such as \texttt{sin} and \texttt{pow} come from Metal on one route and from the host library on the other, so a job may differ in the last bits according to where it ran, whereas the basic operations agreed exactly in every test. A wild pointer that the GPU would tolerate can stop the host process on the CPU route. The idle-core count treats logical cores as equal, which overstates capacity on a processor with two threads per core.
+
+The sparse solver covers one case of the cuDSS interface. It refuses symmetric indefinite matrices, which Tellus3D produces in consolidation analyses, and neither that refusal nor the report of a non-positive pivot has been exercised through the host program. Double precision is reached by refinement, which worked for the tested matrix, whose condition number the code's records put at about 1,900, and must fail for a sufficiently ill-conditioned one. The benchmark's FP64 mode holds two factors at once, and the factorisation time then varied between 16 and 38~s, which we attribute to GPU memory pressure without having confirmed it. Only the benchmark program was run, not a complete Tellus3D analysis, and METIS must be installed for the large matrix to fit.
+
+The PyTorch connector covers a small set of operations and one tested model. Its final version was timed in three runs of one session, none on a fully idle machine, its training path requires the gradient to be computed before the next forward pass of the same model and was compared only with PyTorch on the CPU, it freezes data-dependent Python branches at their first outcome, it handles only single-precision tensors on the device, and it keeps one buffer per value without reuse, which a large model would feel. The results of the kernel study are for one model and one image, and no accuracy was measured on a data set. The training program fine-tunes with fixed batch normalisation only, was run on eight images, lowered the validation accuracy, and was compared in speed with PyTorch only on a loaded machine. In both programs half precision and 8-bit quantisation were not implemented, and the inference comparison with ONNX Runtime rests on three runs on a machine whose load changed the timings of every engine by up to a factor of two during the day.
+
+The evidence has limits as well. All results come from one machine, which other applications were using during the router measurements, so that the same GPU kernel differed by up to a factor of 2.3 between sessions, and the Intel GPU failed the contended atomic test. Timings are single runs or medians of ten launches. During development one run of a short reproduction of test~2 returned wrong wall forces on a build that returned correct forces in 17 later runs, and we could neither reproduce nor explain that run. The Granum comparison is between two engines of the same code, so it shows that the translated kernels compute what the CPU engine computes within single precision, and it does not show bit-level agreement with an NVIDIA GPU. That comparison, and a double-precision application larger than the test kernels, are the next steps.
+
+\section{Conclusions}
+
+Programs can be connected to Apple Metal without changes inside them at three points, the CUDA driver interface, the interface of a closed solver library and the compiler backend of PyTorch. The first of these can be built despite the absence of raw pointers, double precision, unstructured branches and wide atomics in Metal Shading Language. A single-buffer address space restored pointer semantics, exact software arithmetic restored IEEE double precision with no mismatch in 20 million operand sets per operation, and a structuring pass removed a dispatch loop that was both 23 to 30 times slower on a large kernel and miscompiled in two patterns. On a Radeon Pro 5500M the library reproduced seven clang-compiled and nine hand-written test kernels exactly and ran the unmodified CUDA kernels of a discrete element code within $2.4\times10^{-3}$ of its CPU engine and 5.7 times faster than 16 CPU threads at 23,599 particles. A router inside the library placed each launch on the GPU or on idle host cores without any change to the host program, kept memory-bound kernels on the GPU, moved a double-precision kernel to the CPU, and fell back to one thread when 12 cores were busy. It gave no gain for the single-precision discrete element code, and it did not reach the faster device's time in the cases measured. A sparse Cholesky solver behind the cuDSS interface let a finite element code run its GPU path unchanged and factorised a stiffness matrix of 333,234 unknowns 3.3 times faster than the code's CPU solver, to the same residual after refinement, although it supports only positive definite matrices and was about 70 times slower than a current NVIDIA card. A study of convolution kernels on a stand-alone YOLOv8n program showed that this GPU is bound by its memory reads and, more precisely, by how many separate memory regions one wave of threads touches in a load. Row-tiled kernels that let a wave share its weights and read consecutive input values brought inference from 35 to 13~ms per image, and the same principle brought the backward pass of training from 118 to about 45~ms, with gradients within $2\times10^{-5}$ of automatic differentiation, whereas the packed layout of mobile inference engines and a plain reduction of the number of loads both failed. A connector for PyTorch then ran the unmodified YOLOv8n model of the Ultralytics package with one added line, with output within $1.6\times10^{-3}$ of PyTorch on the CPU, and with every operation of its graph on the GPU, in 12.0~ms per image in the quietest run, level with the stand-alone program, 2.7 times faster than ONNX Runtime on the CPU and 3.7 times faster than PyTorch's Metal backend on the same GPU. What made the difference between the first version, at 26.7~ms, and the last was the removal of transfers between the devices and not a faster kernel. Training through the connector reproduced the gradients of PyTorch for all 183 parameter tensors and, once the values saved for the gradient stayed in device memory and the operations of training had kernels, ran 2.0 to 2.4 times faster than PyTorch on the CPU on a machine under load, having started at half its speed, with the forward and backward passes about three times faster and the loss, which stays on the CPU, now a fifth of the step. The practical use is local work on an Intel-based Mac, for CUDA solvers before a run on NVIDIA hardware and for PyTorch models that would otherwise run on the CPU. The work remains a single-machine study of a partial interface, and agreement with NVIDIA hardware is still to be measured.
+
+\section*{Code and data}
+
+The library, the test kernels, the benchmark outputs behind Table~\ref{tab:chung} and the scripts for the figures are in the project folder \texttt{telluda} (sources in \texttt{src}, data in \texttt{paper/data}). The PyTorch connector and its tests are in \texttt{connect}, and the stand-alone YOLOv8n programs of the kernel study and their kernels are in \texttt{yolo}.
+
+\begin{thebibliography}{99}\small
+\bibitem{nickolls2008} Nickolls J, Buck I, Garland M, Skadron K. Scalable parallel programming with CUDA. \emph{ACM Queue} 2008;6(2):40--53.
+\bibitem{zluda} Janik A. ZLUDA: CUDA on non-NVIDIA GPUs [software]. \url{https://github.com/vosen/ZLUDA}.
+\bibitem{chipstar} chipStar: making HIP/CUDA applications cross-vendor portable by building on open standards. \emph{The International Journal of High Performance Computing Applications}, published online 2026; software at \url{https://github.com/CHIP-SPV/chipStar}.
+\bibitem{msl} Apple Inc. \emph{Metal Shading Language Specification}. \url{https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf}.
+\bibitem{lattner2004} Lattner C, Adve V. LLVM: a compilation framework for lifelong program analysis and transformation. In: \emph{Proceedings of the International Symposium on Code Generation and Optimization (CGO)}; 2004. p.~75--86.
+\bibitem{ptx} NVIDIA Corporation. \emph{Parallel Thread Execution ISA}, application guide. \url{https://docs.nvidia.com/cuda/parallel-thread-execution/}.
+\bibitem{ieee754} IEEE. \emph{IEEE Standard for Floating-Point Arithmetic}, IEEE Std 754-2019.
+\bibitem{softfloat} Hauser JR. Berkeley SoftFloat, release 3 [software]. \url{http://www.jhauser.us/arithmetic/SoftFloat.html}.
+\bibitem{dekker1971} Dekker TJ. A floating-point technique for extending the available precision. \emph{Numerische Mathematik} 1971;18:224--242.
+\bibitem{cooper2001} Cooper KD, Harvey TJ, Kennedy K. \emph{A simple, fast dominance algorithm}. Technical report, Rice University; 2001.
+\bibitem{haas2017} Haas A, Rossberg A, Schuff DL, Titzer BL, Holman M, Gohman D, Wagner L, Zakai A, Bastien JF. Bringing the web up to speed with WebAssembly. In: \emph{Proceedings of the 38th ACM SIGPLAN Conference on Programming Language Design and Implementation (PLDI)}; 2017. p.~185--200.
+\bibitem{zakai2011} Zakai A. Emscripten: an LLVM-to-JavaScript compiler. In: \emph{OOPSLA '11 Companion}; 2011. p.~301--312.
+\bibitem{hecht1972} Hecht MS, Ullman JD. Flow graph reducibility. \emph{SIAM Journal on Computing} 1972;1(2):188--202.
+\bibitem{cundall1979} Cundall PA, Strack ODL. A discrete numerical model for granular assemblies. \emph{G\'eotechnique} 1979;29(1):47--65.
+\bibitem{chung2011} Chung YC, Ooi JY. Benchmark tests for verifying discrete element modelling codes at particle impact level. \emph{Granular Matter} 2011;13:643--656. doi:10.1007/s10035-011-0277-0.
+\bibitem{hertz1882} Hertz H. \"Uber die Ber\"uhrung fester elastischer K\"orper. \emph{Journal f\"ur die reine und angewandte Mathematik} 1882;92:156--171.
+\bibitem{cudss} NVIDIA Corporation. \emph{cuDSS: direct sparse solver library}, documentation. \url{https://docs.nvidia.com/cuda/cudss/}.
+\bibitem{karypis1998} Karypis G, Kumar V. A fast and high quality multilevel scheme for partitioning irregular graphs. \emph{SIAM Journal on Scientific Computing} 1998;20(1):359--392.
+\bibitem{amestoy1996} Amestoy PR, Davis TA, Duff IS. An approximate minimum degree ordering algorithm. \emph{SIAM Journal on Matrix Analysis and Applications} 1996;17(4):886--905.
+\bibitem{liu1990} Liu JWH. The role of elimination trees in sparse factorization. \emph{SIAM Journal on Matrix Analysis and Applications} 1990;11(1):134--172.
+\bibitem{gilbert1994} Gilbert JR, Ng EG, Peyton BW. An efficient algorithm to compute row and column counts for sparse Cholesky factorization. \emph{SIAM Journal on Matrix Analysis and Applications} 1994;15(4):1075--1091.
+\bibitem{davis2006} Davis TA. \emph{Direct Methods for Sparse Linear Systems}. Philadelphia: SIAM; 2006.
+\bibitem{carson2018} Carson E, Higham NJ. Accelerating the solution of linear systems by iterative refinement in three precisions. \emph{SIAM Journal on Scientific Computing} 2018;40(2):A817--A847.
+\bibitem{yolov8} Jocher G, Chaurasia A, Qiu J. Ultralytics YOLOv8 [software]; 2023. \url{https://github.com/ultralytics/ultralytics}.
+\bibitem{onnx} ONNX: Open Neural Network Exchange [software]. \url{https://onnx.ai}.
+\bibitem{tensorrt} NVIDIA Corporation. \emph{TensorRT}, developer guide. \url{https://docs.nvidia.com/deeplearning/tensorrt/}.
+\bibitem{onnxruntime} ONNX Runtime developers. ONNX Runtime [software]. \url{https://onnxruntime.ai}.
+\bibitem{lee2019} Lee, J., Chirkov, N., Ignasheva, E., Pisarchyk, Y., Shieh, M., Riccardi, F., Sarokin, R., Kulik, A., Grundmann, M., 2019. On-device neural net inference with mobile GPUs. arXiv:1907.01989.
+\bibitem{jiang2020} Jiang, X., Wang, H., Chen, Y., et al., 2020. MNN: a universal and efficient inference engine. Proceedings of Machine Learning and Systems 2. arXiv:2002.12418.
+\bibitem{goto2008} Goto, K., van de Geijn, R.A., 2008. Anatomy of high-performance matrix multiplication. ACM Transactions on Mathematical Software 34(3), 12.
+\bibitem{lu2020} Lu, G., Zhang, W., Wang, Z., 2020. Optimizing GPU memory transactions for convolution operations. IEEE International Conference on Cluster Computing (CLUSTER).
+\bibitem{ji2019} Ji, Z., 2019. ILP-M Conv: optimize convolution algorithm for single-image convolution neural network inference on mobile GPUs. arXiv:1909.02765.
+\end{thebibliography}
+
+\end{document}

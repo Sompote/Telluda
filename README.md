@@ -8,6 +8,12 @@ It is written in Rust (about 4,300 lines, with the Metal and C kernels) and was 
 machine: a 16-inch MacBook Pro, Intel Core i9-9880H, 32 GB, Radeon Pro 5500M 8 GB, macOS 14.4.1.
 It is a research prototype that covers what four test workloads needed, not a complete CUDA.
 
+![Overall benchmark: Granum, Tellus3D and YOLOv8n through Telluda against the same programs on the CPU](docs/img/fig0_overview.png)
+
+Three unmodified programs on a Radeon Pro 5500M against themselves on the CPU: Granum (discrete elements) 5.7 times,
+Tellus3D (finite elements, sparse factorisation) 3.3 times, YOLOv8n inference 8.2 times and a YOLOv8n training step
+2.4 times. The paper built around this benchmark is `paper/manu2.pdf`; `paper/manu.pdf` is the earlier arrangement.
+
 ![Architecture of Telluda in four layers](docs/img/fig_arch.png)
 
 *Unmodified host programs (layer 1) call the CUDA interfaces that Telluda exports (layer 2). The core
