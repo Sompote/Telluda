@@ -325,20 +325,34 @@ concatenation, split, max pooling, nearest upsampling, reshapes) and leaves ever
 the CPU, so a model is never rejected for an operation that is missing. Weights are graph inputs and are uploaded
 again only when they change.
 
-| Check (`connect/test_yolo_infer.py`, `connect/test_train_small.py`) | Result |
-|---|---|
-| Ultralytics YOLOv8n, package model object, 640 x 640, against PyTorch CPU | max difference 1.0e-3 where the largest value is 638 |
-| operations of that graph | 118 on the GPU with 171 fused into them, 15 small ones on the CPU |
-| time per image (machine under load 5 to 15, not a clean measurement) | 25-45 ms, PyTorch CPU 115-274 ms in the same runs |
-| small model in training mode, 9 gradient tensors against PyTorch | largest relative difference 3.7e-7, batch-norm statistics updated |
+| Unmodified Ultralytics YOLOv8n, 640 x 640 (`connect/bench_yolo.py`, medians of 60 images, load near 9) | Run 1 | Run 2 |
+|---|---|---|
+| Telluda connector on the Radeon, all 129 operations on the GPU | 13.5 ms | 15.2 ms |
+| ONNX Runtime, CPU | 49.2 ms | 61.9 ms |
+| PyTorch 2.2.2 MPS, same GPU | 63.3 ms | 75.7 ms |
+| PyTorch 2.2.2 CPU | 157.5 ms | 201.3 ms |
 
-State and limits: inference is on the GPU; in training the forward pass is partly on the GPU while the gradient of
-the convolution and batch normalisation in training mode still run on the CPU, so training is correct but not
-yet fast. The graph is captured by running the model once per input shape, so data-dependent Python branches are
-frozen. `torch.compile(model, backend="telluda")` is registered as well, but PyTorch 2.2's own tracer returns
-wrong values for Ultralytics' SPPF and C2f blocks with every backend (it mis-traces `list.extend(generator)`),
-which is why `telluda_torch.compile` exists. PyTorch for macOS has no CUDA build, so it cannot call a CUDA
-library directly; this connector is the route by which PyTorch programs reach Telluda.
+The output differs from PyTorch on the CPU by at most 1.6e-3 where the largest value is about 640. The load of
+these runs favours the GPU; on a quiet machine the other engines took 31.0, 39.1 and 93.1 ms, which gives
+factors of 2.3, 2.9 and 6.9. The first version of the connector took 26.7 ms; in-place concatenation, lazy
+outputs (each returned tensor is copied to the host only when read), constants uploaded once and kernels for
+the detection head brought it level with the hand-built engine of section 5 (13.3 ms).
+
+| Training the same model, unmodified, batch 4 at 320 x 320 (`connect/test_yolo_train.py`) | Result |
+|---|---|
+| loss of the first step | 26.17862 in both |
+| 183 gradient tensors against PyTorch | largest relative difference 1.96e-5, median 4.6e-6 |
+| eight further SGD steps | both fall from 26.18 to 9.62 |
+| time per step | **973 ms through the connector, 483 ms in PyTorch on the CPU** |
+
+Training is correct but slower than the CPU today: batch normalisation in training mode and the gradients of
+the convolution and of batch normalisation have no kernels yet, so 737 of the 1,022 gradient operations run on
+the CPU and every layer crosses between the devices. Other limits: the graph is captured by running the model
+once per input shape, so data-dependent Python branches are frozen. `torch.compile(model, backend="telluda")`
+is registered as well, but PyTorch 2.2's own tracer returns wrong values for Ultralytics' SPPF and C2f blocks
+with every backend (it mis-traces `list.extend(generator)`), which is why `telluda_torch.compile` exists.
+PyTorch for macOS has no CUDA build, so this connector is the route by which PyTorch programs reach Telluda.
+`TELLUDA_TORCH_VERBOSE=1` reports what runs where and `TELLUDA_TORCH_PROFILE=1` times the steps.
 
 ### 6. YOLOv8n fine-tuning
 
