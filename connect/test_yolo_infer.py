@@ -17,6 +17,6 @@ with torch.no_grad():
     for r in range(reps // 5):
         for name, f in (("telluda", fast), ("cpu", model)):
             for _ in range(5):
-                t = time.perf_counter(); f(x); T[name].append(time.perf_counter() - t)
+                t = time.perf_counter(); f(x)[0]; T[name].append(time.perf_counter() - t)   # the detections are read
 print(f"telluda_torch.compile(model): median {np.median(T['telluda']) * 1e3:.1f} ms, min {min(T['telluda']) * 1e3:.1f} | "
       f"PyTorch CPU: median {np.median(T['cpu']) * 1e3:.1f} ms, min {min(T['cpu']) * 1e3:.1f} | load {os.getloadavg()[0]:.1f}")

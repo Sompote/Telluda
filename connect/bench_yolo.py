@@ -12,8 +12,8 @@ with torch.no_grad():
     ref = model(x)[0]
     fast = telluda_torch.compile(model)
     print(f"connector output against PyTorch CPU: max abs difference {(fast(x)[0] - ref).abs().max():.2e} (max |value| {ref.abs().max():.0f})")
-    eng["Telluda connector (Radeon)"] = lambda: fast(x)
-    eng["PyTorch CPU"] = lambda: model(x)
+    eng["Telluda connector (Radeon)"] = lambda: fast(x)[0]      # every engine delivers the detections to the host
+    eng["PyTorch CPU"] = lambda: model(x)[0]
     if torch.backends.mps.is_available():
         mm = copy.deepcopy(model).to("mps")
         eng["PyTorch MPS (Radeon)"] = lambda: mm(x.to("mps"))[0].cpu()
